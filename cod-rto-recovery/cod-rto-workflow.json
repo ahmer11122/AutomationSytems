@@ -1,0 +1,327 @@
+{
+  "name": "COD RTO Recovery (Ahmer Ali)",
+  "active": true,
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "cod-order",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "3cb9fef4-9af7-4a1c-8625-73b4bee4146d",
+      "name": "Order Intake Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "cod-order"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 1) Order intake -> validate + RTO risk score.\n// Evidence: unconfirmed orders are the largest fixable RTO driver; repeat\n// refusers, incomplete addresses and burst/fake patterns concentrate loss.\nconst b = $input.first().json.body || $input.first().json;\nconst msg = String(b.message || b.text || '').trim();\nconst opt_out = /^(stop|unsubscribe|band karo|mat bhejo)[.! ]*$/i.test(msg);\nlet phone = String(b.phone || b.from || '').replace(/[^0-9+]/g, '');\nif (phone.startsWith('00')) phone = '+' + phone.slice(2);\nelse if (phone.startsWith('0')) phone = '+92' + phone.slice(1);\nelse if (phone.startsWith('92')) phone = '+' + phone;\nconst phone_valid = /^\\+92\\d{10}$/.test(phone);\nconst name = String(b.name || 'Customer').trim().slice(0, 60) || 'Customer';\nconst order_id = String(b.order_id || ('ORD-' + Date.now().toString(36).toUpperCase()));\nconst items = Array.isArray(b.items) ? b.items : [];\nconst item_count = items.reduce((s, i) => s + Math.max(1, parseInt(i && i.qty, 10) || 1), 0);\nconst total_pkr = Number(b.total_pkr);\nconst payment = String(b.payment || 'cod').toLowerCase();\nconst address = String(b.address || '').trim();\nconst city = String(b.city || '').trim();\nconst errors = [];\nif (!phone_valid) errors.push('valid Pakistan mobile number missing');\nif (!items.length) errors.push('order items missing');\nif (!isFinite(total_pkr) || total_pkr <= 0) errors.push('order total missing');\nif (address.length < 15) errors.push('delivery address too short/incomplete');\nif (!city) errors.push('city missing');\nconst past_refusals = Math.max(0, parseInt(b.past_refusals ?? 0, 10) || 0);\nconst past_delivered = Math.max(0, parseInt(b.past_delivered ?? 0, 10) || 0);\nconst orders_last_2h_same_phone = Math.max(0, parseInt(b.orders_last_2h_same_phone ?? 0, 10) || 0);\nconst avg_order_value_pkr = Number(b.avg_order_value_pkr) || null;\nlet risk = 0; const risk_reasons = [];\nif (past_refusals >= 2) { risk += 45; risk_reasons.push(past_refusals + ' past refused deliveries'); }\nelse if (past_refusals === 1) { risk += 25; risk_reasons.push('1 past refused delivery'); }\nif (address.length < 25) { risk += 20; risk_reasons.push('short/incomplete address'); }\nif (!/\\d/.test(address)) { risk += 10; risk_reasons.push('address has no house/street number'); }\nif (orders_last_2h_same_phone >= 3) { risk += 25; risk_reasons.push(orders_last_2h_same_phone + ' orders from this number in 2 hours'); }\nif (avg_order_value_pkr && isFinite(total_pkr) && total_pkr >= avg_order_value_pkr * 2) {\n  risk += 15; risk_reasons.push('order value at least 2x store average');\n}\nif (past_delivered >= 2 && past_refusals === 0) { risk -= 20; risk_reasons.push(past_delivered + ' past delivered orders'); }\nrisk = Math.max(0, Math.min(100, risk));\nconst risk_level = risk >= 50 ? 'HIGH' : risk >= 25 ? 'MEDIUM' : 'LOW';\nreturn [{ json: {\n  order_id, source: b.source || 'shopify', name, phone, phone_valid,\n  items, item_count, total_pkr: isFinite(total_pkr) ? total_pkr : null,\n  payment, address, city, past_refusals, past_delivered,\n  orders_last_2h_same_phone, opt_out,\n  risk_score: risk, risk_level, risk_reasons,\n  valid: errors.length === 0 && !opt_out, errors,\n  received_at: new Date().toISOString(),\n}}];"
+      },
+      "id": "8b545318-f59c-4c47-9f22-8a4176883ccb",
+      "name": "Validate + RTO Risk",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "a779e966-a949-412e-be32-728ffd5aef09",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "55fa1e43-639d-4c52-8e7b-9c3a601fb929",
+      "name": "Valid Order?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 2) Confirmation plan. Dispatch gate: parcel is packed/shipped ONLY after\n// the customer confirms. Follow-ups at T+2h and before the dispatch cut-off;\n// still silent after that -> staff call list, never auto-shipped.\nconst j = $input.first().json;\nconst itemsText = j.items.map(i => (i.qty || 1) + ' x ' + (i.title || 'item')).join(', ');\nconst base = `Assalamualaikum ${j.name}, your order ${j.order_id} (${itemsText}) total PKR ${j.total_pkr} cash on delivery. Deliver to: ${j.address}, ${j.city}.`;\nconst messages = [\n  { type: 'confirm_now', send_after_minutes: 0, dedup_key: j.order_id + ':confirm',\n    text: base + ' Reply 1 to confirm, 2 to cancel, 3 to fix the address. We dispatch only confirmed orders.' },\n  { type: 'confirm_reminder_2h', send_after_minutes: 120, dedup_key: j.order_id + ':confirm2h',\n    text: `Assalamualaikum ${j.name}, your order ${j.order_id} (PKR ${j.total_pkr} COD) is held until you confirm. Reply 1 to confirm, 2 to cancel, 3 to fix the address.` },\n];\nconst status = j.payment !== 'cod' ? 'PREPAID_RELEASED'\n  : j.risk_level === 'HIGH' ? 'HELD_HIGH_RISK_CONFIRM_AND_CALL'\n  : 'HELD_AWAITING_CONFIRMATION';\nreturn [{ json: { ...j, status,\n  dispatch_allowed: j.payment !== 'cod',\n  confirmation_messages: j.payment === 'cod' ? messages : [],\n  staff_alert: j.risk_level === 'HIGH'\n    ? `[HIGH RTO RISK ${j.risk_score}] ${j.order_id} PKR ${j.total_pkr} ${j.name} ${j.phone} ${j.city}. Reasons: ${j.risk_reasons.join(', ')}. Do not pack until confirmed; call if no reply in 2 hours.`\n    : `[NEW COD ORDER] ${j.order_id} PKR ${j.total_pkr} ${j.city} - risk ${j.risk_level} ${j.risk_score}, confirmation sent, dispatch held.`,\n} }];"
+      },
+      "id": "522fe0f7-5ac5-42db-be37-f6c42358dc6e",
+      "name": "Confirmation Plan + Dispatch Gate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "bc6f3ce0-71bc-4c82-aeef-92e3efdb1737",
+      "name": "Respond Order",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const j = $input.first().json;\nif (j.opt_out) return [{ json: { ...j, status: 'OPTED_OUT', dispatch_allowed: false,\n  customer_reply: 'You have been unsubscribed from order messages. Reply START anytime to opt back in.' } }];\nreturn [{ json: { ...j, status: 'NEEDS_DETAILS', dispatch_allowed: false,\n  customer_reply: 'Assalamualaikum, we could not process your order yet: ' + j.errors.join('; ') +\n    '. Please send your full address with house/street number, area and city, and a mobile number that stays on. Need a person? Reply HUMAN.',\n  staff_alert: `[INCOMPLETE ORDER] ${j.order_id} held before packing: ${j.errors.join('; ')}.` } }];"
+      },
+      "id": "8013977d-98c6-4e3e-90a1-f54258cc9876",
+      "name": "Ask For Missing Details",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "99bfce75-cb76-4aa6-824e-ab83687b9ade",
+      "name": "Respond Needs Details",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        880,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "cod-reply",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "cd3bbd0b-9e30-4651-830c-811d05c3a9eb",
+      "name": "Customer Reply Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        320
+      ],
+      "webhookId": "cod-reply"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 3) Customer reply. Confirm releases dispatch; cancel stops the order\n// before any courier cost exists; address fix re-opens confirmation.\nconst b = $input.first().json.body || $input.first().json;\nconst o = b.order || {};\nconst reply = String(b.reply || b.message || b.text || '').trim();\nlet out;\nif (/^(stop|unsubscribe|band karo|mat bhejo)[.! ]*$/i.test(reply)) {\n  out = { status: 'OPTED_OUT', dispatch_allowed: false,\n    customer_reply: 'You have been unsubscribed from order messages. Reply START anytime to opt back in.' };\n} else if (/^(human|staff|agent|bandah|insaan)[.! ]*$/i.test(reply) || /talk to/i.test(reply)) {\n  out = { status: 'STAFF_HANDOFF', dispatch_allowed: false,\n    customer_reply: 'Sure, connecting you to our team. Please share your question here and they will reply.',\n    staff_alert: `[HANDOFF] ${o.name || 'Customer'} ${o.phone || ''} order ${o.order_id || ''} asked for a person.` };\n} else if (/^(1|yes|confirm|confirmed|theek hai|bhej dein|bhej den)[.! ]*$/i.test(reply)) {\n  out = { status: 'CONFIRMED_RELEASED_TO_DISPATCH', dispatch_allowed: true,\n    customer_reply: `Shukriya ${o.name || ''}, order ${o.order_id || ''} is confirmed and going to dispatch. Please keep PKR ${o.total_pkr || ''} ready and your phone on when the rider comes.`,\n    staff_note: 'Confirmed by customer, release to packing/courier booking: ' + (o.order_id || '') + '.' };\n} else if (/^(2|cancel|cancel kar do|nahi chahiye)[.! ]*$/i.test(reply)) {\n  out = { status: 'CANCELLED_BEFORE_DISPATCH', dispatch_allowed: false, restock: true,\n    customer_reply: 'No problem, your order is cancelled before dispatch. Whenever you are ready, order again.',\n    staff_note: 'Cancelled in chat before dispatch, no courier cost spent: ' + (o.order_id || '') + '. Restock items.' };\n} else if (/^(3|address|address change|ghalat address)[.! ]*$/i.test(reply)) {\n  out = { status: 'ADDRESS_FIX_REQUESTED', dispatch_allowed: false,\n    customer_reply: 'Please send the correct full address: house number, street, area/block, nearest landmark and city. We will confirm the order again on the new address before dispatch.',\n    staff_note: 'Address fix requested, dispatch stays held: ' + (o.order_id || '') + '.' };\n} else if (reply.length >= 25 && /\\d/.test(reply)) {\n  out = { status: 'ADDRESS_UPDATED_RECONFIRM', dispatch_allowed: false,\n    new_address: reply.slice(0, 300),\n    customer_reply: `Address updated to: ${reply.slice(0, 300)}. Reply 1 to confirm order ${o.order_id || ''} (PKR ${o.total_pkr || ''} COD) on this address, or 2 to cancel.`,\n    staff_note: 'New address received, waiting re-confirmation: ' + (o.order_id || '') + '.' };\n} else {\n  out = { status: 'CLARIFY', dispatch_allowed: false,\n    customer_reply: 'Please reply 1 to confirm your order, 2 to cancel, 3 to fix the address, or HUMAN to talk to our team.',\n    staff_note: 'Unclear reply, clarification sent (nothing guessed): \"' + reply.slice(0, 120) + '\"' };\n}\nreturn [{ json: { order_id: o.order_id || null, reply, ...out } }];"
+      },
+      "id": "a3a99ed9-ff46-427a-95de-1c0bc7579af8",
+      "name": "Handle Customer Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "1843e8bb-542a-43db-b8a5-1fb2604d06da",
+      "name": "Respond Reply",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "cod-courier",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "2e35a1b1-0f2b-49e2-8f27-a16058ce22bd",
+      "name": "Courier Event Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        560
+      ],
+      "webhookId": "cod-courier"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 4) Courier events. A failed attempt is recovered in chat the same day\n// (retry / new address / cancel) instead of silently becoming an RTO.\n// Delivered closes the loop with a review request; returned parcels feed\n// the refusal history that powers the risk score on the next order.\nconst b = $input.first().json.body || $input.first().json;\nconst o = b.order || {};\nconst event = String(b.event || '').toLowerCase();\nconst attempt = Math.max(1, parseInt(b.attempt ?? 1, 10) || 1);\nlet out;\nif (event === 'out_for_delivery') {\n  out = { status: 'OUT_FOR_DELIVERY',\n    customer_reply: `Assalamualaikum ${o.name || ''}, your order ${o.order_id || ''} is out for delivery today. Please keep PKR ${o.total_pkr || ''} ready and your phone on.` };\n} else if (event === 'failed_attempt' && attempt < 2) {\n  out = { status: 'NDR_RECOVERY_SENT',\n    customer_reply: `Assalamualaikum ${o.name || ''}, the rider could not deliver order ${o.order_id || ''} today. Reply 1 for delivery tomorrow, 2 to give a better address/landmark, or 3 to cancel.`,\n    staff_note: 'First failed attempt, recovery message sent same day: ' + (o.order_id || '') + '.' };\n} else if (event === 'failed_attempt') {\n  out = { status: 'STAFF_CALL_BEFORE_RTO',\n    customer_reply: `Assalamualaikum ${o.name || ''}, delivery of order ${o.order_id || ''} failed again. Our team will call you to fix a time, or reply HUMAN here.`,\n    staff_alert: `[CALL BEFORE RTO] ${o.order_id || ''} ${o.name || ''} ${o.phone || ''} failed ${attempt} attempts. Call now; parcel returns to origin if this attempt window closes.` };\n} else if (event === 'delivered') {\n  out = { status: 'DELIVERED', record_delivered: true,\n    customer_reply: `Shukriya ${o.name || ''}, order ${o.order_id || ''} delivered. If anything is wrong, reply HUMAN and our team will fix it. A short review helps us a lot.` };\n} else if (event === 'returned_rto') {\n  out = { status: 'RETURNED_RTO', record_refusal: true, restock: true,\n    staff_alert: `[RTO] ${o.order_id || ''} returned undelivered. Restock after QC, add refusal to ${o.phone || 'customer'} history so the next order is risk-scored.` };\n} else {\n  out = { status: 'UNKNOWN_EVENT',\n    staff_note: 'Courier event not recognised, nothing sent: \"' + event.slice(0, 60) + '\"' };\n}\nreturn [{ json: { order_id: o.order_id || null, event, attempt, ...out } }];"
+      },
+      "id": "54fab18c-0772-4d0c-94f9-eba4a01b3db8",
+      "name": "Handle Courier Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "a940eca6-1b77-4c83-8110-3a91541d02db",
+      "name": "Respond Courier",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        560
+      ]
+    }
+  ],
+  "connections": {
+    "Order Intake Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate + RTO Risk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate + RTO Risk": {
+      "main": [
+        [
+          {
+            "node": "Valid Order?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Order?": {
+      "main": [
+        [
+          {
+            "node": "Confirmation Plan + Dispatch Gate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ask For Missing Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Confirmation Plan + Dispatch Gate": {
+      "main": [
+        [
+          {
+            "node": "Respond Order",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask For Missing Details": {
+      "main": [
+        [
+          {
+            "node": "Respond Needs Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Customer Reply Webhook": {
+      "main": [
+        [
+          {
+            "node": "Handle Customer Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handle Customer Reply": {
+      "main": [
+        [
+          {
+            "node": "Respond Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Courier Event Webhook": {
+      "main": [
+        [
+          {
+            "node": "Handle Courier Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handle Courier Event": {
+      "main": [
+        [
+          {
+            "node": "Respond Courier",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
