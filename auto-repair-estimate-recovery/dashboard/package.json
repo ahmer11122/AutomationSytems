@@ -1,0 +1,1 @@
+{"description":"Owner dashboard for Auto Repair Estimate Recovery (Ahmer Ali). Zero dependencies: Node node:sqlite + http.","engines":{"node":">=22.5"},"name":"auto-repair-estimate-dashboard","private":true,"scripts":{"seed":"node seed.js","seed:reset":"node seed.js --reset","start":"node server.js","test":"node test.js"},"version":"1.0.0"}

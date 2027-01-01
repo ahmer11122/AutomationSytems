@@ -1,0 +1,393 @@
+{
+  "name": "Auto Repair Estimate Recovery (Ahmer Ali)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "auto-estimate",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "952c346a-138d-4006-b5fe-0912fb9a0e14",
+      "name": "Estimate Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "auto-estimate"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 1) Estimate intake -> tiered digital estimate message + owner alert.\n// Shop sends line items with ITS prices and tier (safety / soon / watch).\n// No price is invented: a missing price blocks sending, owner task created.\nconst b = $input.first().json.body || $input.first().json;\nconst msg = String(b.message || b.text || '').trim();\nconst opt_out = /^(stop|unsubscribe)[.! ]*$/i.test(msg);\nlet phone = String(b.phone || b.from || '').replace(/[^0-9+]/g, '');\nif (phone.startsWith('+1')) phone = phone.slice(2);\nelse if (phone.startsWith('1') && phone.length === 11) phone = phone.slice(1);\nconst phone_valid = /^[2-9]\\d{9}$/.test(phone);\nif (phone_valid) phone = '+1' + phone;\nconst name = String(b.name || 'Customer').trim().slice(0, 60) || 'Customer';\nconst vehicle = String(b.vehicle || '').trim().slice(0, 80);\nconst photo_evidence = b.photo_evidence === true;\nconst raw_items = Array.isArray(b.items) ? b.items : [];\nconst errors = [];\nif (!phone_valid) errors.push('valid US phone number missing');\nif (!vehicle) errors.push('vehicle missing');\nif (!raw_items.length) errors.push('at least one estimate line needed');\nconst items = raw_items.map((it, i) => ({\n  name: String((it && it.name) || ('Item ' + (i + 1))).trim().slice(0, 80),\n  tier: ['safety', 'soon', 'watch'].includes(String(it && it.tier).toLowerCase())\n    ? String(it.tier).toLowerCase() : null,\n  price_usd: (it && typeof it.price_usd === 'number' && it.price_usd > 0) ? it.price_usd : null,\n}));\nitems.forEach(it => {\n  if (!it.tier) errors.push('tier missing (safety, soon or watch) for: ' + it.name);\n  if (it.price_usd === null) errors.push('shop price missing for: ' + it.name);\n});\nconst sum = tier => items.filter(i => i.tier === tier)\n  .reduce((a, i) => a + (i.price_usd || 0), 0);\nconst safety_total = sum('safety'), soon_total = sum('soon'), watch_total = sum('watch');\nconst total = safety_total + soon_total + watch_total;\nconst safety_count = items.filter(i => i.tier === 'safety').length;\n// Owner priority: safety work waiting + value + photo evidence attached.\nlet score = 0; const reasons = [];\nif (safety_count) { score += 35; reasons.push(safety_count + ' safety item(s) waiting'); }\nif (total >= 750) { score += 30; reasons.push('estimate $' + total); }\nelse if (total >= 350) { score += 20; reasons.push('estimate $' + total); }\nelse if (total > 0) { score += 10; reasons.push('estimate $' + total); }\nif (photo_evidence) { score += 20; reasons.push('photo evidence attached'); }\nif (vehicle) { score += 5; reasons.push('vehicle given'); }\nscore = Math.min(100, score);\nconst priority = score >= 70 ? 'HOT' : score >= 45 ? 'WARM' : 'STANDARD';\nreturn [{ json: {\n  estimate_id: 'EST-' + Date.now().toString(36).toUpperCase(),\n  source: b.source || 'shop', name, phone, phone_valid, vehicle, photo_evidence,\n  items, safety_total, soon_total, watch_total, total_usd: total, safety_count,\n  opt_out, priority_score: score, priority, priority_reasons: reasons,\n  valid: errors.length === 0 && !opt_out, errors,\n  received_at: new Date().toISOString(),\n} }];"
+      },
+      "id": "2574b9a2-96cc-41e9-8d21-502efd0c181c",
+      "name": "Validate + Tier Estimate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "f4e6d0a1-3ef0-406d-8690-0bf254d87ed4",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "3fa3fd40-413e-4b01-b382-cf0c8edca336",
+      "name": "Valid Estimate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 2) Tiered estimate message: proof first, fix-today vs can-wait, every price\n// in writing, one-tap reply options. Work does not start before approval.\nconst j = $input.first().json;\nconst line = i => `- ${i.name}: $${i.price_usd}`;\nconst block = (tier, label) => {\n  const rows = j.items.filter(i => i.tier === tier);\n  return rows.length ? label + '\\n' + rows.map(line).join('\\n') : '';\n};\nconst parts = [\n  block('safety', 'Fix today (safety):'),\n  block('soon', 'Fix soon:'),\n  block('watch', 'Watch for now:'),\n].filter(Boolean).join('\\n');\nconst photoLine = j.photo_evidence\n  ? ' We have attached photos of the worn parts so you can see exactly what we found.'\n  : '';\nconst safetyOnly = j.safety_count && (j.soon_total || j.watch_total)\n  ? ` Reply 2 to approve only the safety work ($${j.safety_total}) and leave the rest for later.`\n  : '';\nreturn [{ json: { ...j, status: 'ESTIMATE_SENT', work_may_start: false,\n  customer_reply: `Hi ${j.name}, your ${j.vehicle} inspection is done.${photoLine}\\n${parts}\\nTotal if we do everything: $${j.total_usd} (parts and labor, before tax). Nothing starts until you approve. Reply 1 to approve all ($${j.total_usd}).${safetyOnly} Reply 3 if not now, or HUMAN to talk to us.`,\n  owner_alert: `[${j.priority} ${j.priority_score}] Estimate ${j.estimate_id} sent: ${j.name} ${j.phone}, ${j.vehicle}, total $${j.total_usd} (safety $${j.safety_total}). Reasons: ${j.priority_reasons.join(', ')}. Waiting on customer approval - bay held until reply or advisor call.`,\n} }];"
+      },
+      "id": "f0dede97-a7d0-4cc1-a79d-a77cd6ec16d2",
+      "name": "Send Tiered Estimate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "6f2469d1-a50e-431d-a9ed-770cf9535435",
+      "name": "Respond Estimate",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const j = $input.first().json;\nif (j.opt_out) return [{ json: { ...j, status: 'OPTED_OUT',\n  customer_reply: 'You have been unsubscribed from service messages. Reply START anytime to opt back in.' } }];\nreturn [{ json: { ...j, status: 'NEEDS_DETAILS', work_may_start: false,\n  owner_alert: `[ESTIMATE HELD] ${j.estimate_id} not sent: ${j.errors.join('; ')}. Fix and resend - no price was guessed.`,\n  customer_reply: 'Hi, we are finishing your estimate and will send it shortly with every price in writing. Need a person? Reply HUMAN.' } }];"
+      },
+      "id": "1249509f-b233-4ce9-817d-90b465ffa23d",
+      "name": "Hold Estimate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "e87150b5-0cf8-48ef-b4e0-9d02b8cf1e11",
+      "name": "Respond Held",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        880,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "auto-approval-reply",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "a424f334-a849-497b-9151-a6b3ed826458",
+      "name": "Approval Reply Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        320
+      ],
+      "webhookId": "auto-approval-reply"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 3) Approval reply: 1 all / 2 safety only / 3 not now. Deferred work gets a\n// dated follow-up plan (14-day photo text, 42-day final). Declined SAFETY work\n// gets an advisor-call task sooner. Nothing is guessed from an unclear reply.\nconst b = $input.first().json.body || $input.first().json;\nconst e = b.estimate || {};\nconst reply = String(b.reply || b.message || b.text || '').trim();\nconst items = Array.isArray(e.items) ? e.items : [];\nconst sum = list => list.reduce((a, i) => a + (i.price_usd || 0), 0);\nconst safety = items.filter(i => i.tier === 'safety');\nconst rest = items.filter(i => i.tier !== 'safety');\nconst followup_plan = deferred => deferred.length ? [\n  { step: 'photo_text', after_days: 14,\n    note: 'Text naming the exact deferred item(s) with the technician photo and a time offer; easy no.' },\n  { step: 'final_call', after_days: 42,\n    note: 'Advisor call naming the exact item(s); stop after this if declined again.' },\n] : [];\nlet out;\nif (/^(stop|unsubscribe)[.! ]*$/i.test(reply)) {\n  out = { status: 'OPTED_OUT', work_may_start: false,\n    customer_reply: 'You have been unsubscribed from service messages. Reply START anytime to opt back in.' };\n} else if (/\\b(complaint|complain|not happy|unhappy|ripped off|overcharged|damaged|scratched|never approved)\\b/i.test(reply)) {\n  out = { status: 'OWNER_ALERT_COMPLAINT', urgent: true, work_may_start: false,\n    customer_reply: 'Sorry about that - the owner has been alerted and will contact you directly today. No work will start without your approval.',\n    owner_alert: `[COMPLAINT] ${e.name || 'Customer'} ${e.phone || ''} wrote: \"${reply.slice(0, 200)}\" - owner to call today.` };\n} else if (/^(human|person|call me|owner|advisor)[.! ]*$/i.test(reply) || reply.toLowerCase().includes('talk to')) {\n  out = { status: 'OWNER_HANDOFF', work_may_start: false,\n    customer_reply: 'Sure, a service advisor will contact you directly. Please share your question here.',\n    owner_alert: `[HANDOFF] ${e.name || 'Customer'} ${e.phone || ''} asked for a person about estimate ${e.estimate_id || ''}.` };\n} else if (/^(1|approve all|approve|yes|approved|go ahead)[.! ]*$/i.test(reply)) {\n  out = { status: 'APPROVED_ALL', work_may_start: true,\n    approved_items: items, approved_total_usd: sum(items), deferred_items: [],\n    customer_reply: `Thanks ${e.name || ''}, approved: $${sum(items)} total (before tax). We are starting now and will message you when your ${e.vehicle || 'car'} is ready. The final bill will not go above the approved total without asking you first.`,\n    owner_note: `Estimate ${e.estimate_id || ''} approved in full $${sum(items)}; work may start.` };\n} else if (/^(2|safety only|just the safety|only safety)[.! ]*$/i.test(reply) && safety.length && rest.length) {\n  out = { status: 'APPROVED_SAFETY_ONLY', work_may_start: true,\n    approved_items: safety, approved_total_usd: sum(safety),\n    deferred_items: rest, deferred_total_usd: sum(rest),\n    followup_plan: followup_plan(rest),\n    customer_reply: `Thanks ${e.name || ''}, approved: safety work only, $${sum(safety)} (before tax). We are starting now. The rest ($${sum(rest)}) is noted on your file - we will check in later, no pressure.`,\n    owner_note: `Estimate ${e.estimate_id || ''} safety-only approved $${sum(safety)}; deferred $${sum(rest)} with 14/42-day follow-up plan.` };\n} else if (/^(3|not now|no|decline|declined|later)[.! ]*$/i.test(reply)) {\n  const safety_declined = safety.length > 0;\n  out = { status: 'DECLINED', work_may_start: false,\n    approved_items: [], approved_total_usd: 0,\n    deferred_items: items, deferred_total_usd: sum(items),\n    followup_plan: followup_plan(items),\n    advisor_call_task: safety_declined\n      ? 'Safety item(s) declined: advisor to call within 3 days, explain the risk plainly, offer a time. Do not pressure.'\n      : null,\n    customer_reply: `No problem ${e.name || ''}, nothing will be done and there is no charge for the estimate. The findings stay on your file with the photos, so whenever you are ready the price in writing still stands. Reply HUMAN anytime.`,\n    owner_alert: `[DECLINED] Estimate ${e.estimate_id || ''} $${sum(items)} declined${safety_declined ? ' INCLUDING SAFETY ITEMS - advisor call within 3 days' : ''}. 14/42-day follow-up plan set.` };\n} else {\n  out = { status: 'CLARIFY', work_may_start: false,\n    customer_reply: 'Just to be sure nothing starts without your say-so: reply 1 to approve all, 2 for safety work only, 3 if not now, or HUMAN to talk to an advisor.',\n    owner_note: 'Unclear approval reply, clarification sent (nothing guessed): \"' + reply.slice(0, 120) + '\"' };\n}\nreturn [{ json: { estimate_id: e.estimate_id || null, reply, ...out } }];"
+      },
+      "id": "9c0d315f-9c91-4a7b-b1e3-a78fdd506550",
+      "name": "Handle Approval Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "9efd82d8-59c7-4c77-8334-4ccff2e3012b",
+      "name": "Respond Approval",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "auto-followup",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "bcc47572-60d7-441f-bcf0-5ef24a7f23e8",
+      "name": "Follow-up Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        560
+      ],
+      "webhookId": "auto-followup"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 4) Declined-work follow-up, fired by schedule with the deferred record.\n// Suppressed if already booked, opted out, or that step already sent.\nconst b = $input.first().json.body || $input.first().json;\nconst d = b.deferred || {};\nconst step = String(b.step || '').trim();\nconst items = Array.isArray(d.deferred_items) ? d.deferred_items : [];\nconst names = items.map(i => i.name).join(', ');\nconst total = items.reduce((a, i) => a + (i.price_usd || 0), 0);\nlet out;\nif (d.opted_out === true) {\n  out = { status: 'FOLLOWUP_SUPPRESSED', reason: 'customer opted out' };\n} else if (d.booked === true) {\n  out = { status: 'FOLLOWUP_SUPPRESSED', reason: 'deferred work already booked' };\n} else if (Array.isArray(d.followups_sent) && d.followups_sent.includes(step)) {\n  out = { status: 'FOLLOWUP_SUPPRESSED', reason: 'step already sent: ' + step };\n} else if (!items.length) {\n  out = { status: 'FOLLOWUP_SUPPRESSED', reason: 'no deferred items on record' };\n} else if (step === 'photo_text') {\n  out = { status: 'FOLLOWUP_SENT', step,\n    customer_message: `Hi ${d.name || ''}, checking in on your ${d.vehicle || 'car'}: ${names} ($${total} in writing from your estimate, photos attached). We have openings this week if you want it done - reply YES for a time, or NO and we will leave it.`,\n    owner_note: '14-day declined-work photo text sent for: ' + names };\n} else if (step === 'final_call') {\n  out = { status: 'FOLLOWUP_TASK', step,\n    owner_alert: `[FINAL FOLLOW-UP] Call ${d.name || 'customer'} ${d.phone || ''} about deferred ${names} ($${total}). Name the exact item, offer a time, easy no. If declined again, stop follow-ups.`,\n    customer_message: null };\n} else {\n  out = { status: 'FOLLOWUP_SUPPRESSED', reason: 'unknown step: ' + step };\n}\nreturn [{ json: { estimate_id: d.estimate_id || null, ...out } }];"
+      },
+      "id": "4e6122e8-998d-43ee-87b2-942fda888ce2",
+      "name": "Declined Follow-up",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "79b9e714-2cf2-4823-ab38-5ef9ffc0b8ad",
+      "name": "Respond Follow-up",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "auto-job-complete",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "40dae4c1-a792-4fb0-abc5-b020c0829245",
+      "name": "Job Complete Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        800
+      ],
+      "webhookId": "auto-job-complete"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 5) Job complete + billing guard. Invoice allowed ONLY up to the approved\n// total; unapproved extra work blocks the invoice and alerts the owner.\n// Ready-for-pickup message, review request, next-service reminder date.\nconst b = $input.first().json.body || $input.first().json;\nconst e = b.estimate || {};\nconst approved_total = typeof b.approved_total_usd === 'number' ? b.approved_total_usd : null;\nconst final_total = typeof b.final_total_usd === 'number' ? b.final_total_usd : null;\nconst completed = b.completed === true;\nconst months = typeof b.next_service_months === 'number' && b.next_service_months > 0\n  ? b.next_service_months : null;\nlet reminder = null;\nif (months) {\n  const d = new Date(); d.setMonth(d.getMonth() + months);\n  reminder = d.toISOString().slice(0, 10);\n}\nlet out;\nif (!completed) {\n  out = { status: 'JOB_NOT_COMPLETED', invoice_allowed: false,\n    owner_alert: `[BILLING GUARD] Job ${e.estimate_id || ''} not marked completed - invoice blocked, no pickup message sent.` };\n} else if (approved_total === null || final_total === null) {\n  out = { status: 'TOTALS_MISSING', invoice_allowed: false,\n    owner_alert: `[BILLING GUARD] Job ${e.estimate_id || ''} missing approved or final total - invoice held until both are recorded.` };\n} else if (final_total > approved_total) {\n  out = { status: 'UNAPPROVED_EXTRA_BLOCKED', invoice_allowed: false,\n    approved_total_usd: approved_total, final_total_usd: final_total,\n    over_by_usd: final_total - approved_total,\n    owner_alert: `[BILLING GUARD] Final $${final_total} is $${final_total - approved_total} above approved $${approved_total} on ${e.estimate_id || ''}. Invoice blocked: get customer approval for the extra work in writing, or remove it. Customer has NOT been billed the extra.`,\n    customer_message: `Hi ${e.name || ''}, your ${e.vehicle || 'car'} is ready. Your approved total was $${approved_total}; anything beyond that needs your approval first, so please talk to us at pickup before paying anything extra.` };\n} else {\n  out = { status: 'READY_FOR_PICKUP', invoice_allowed: true,\n    invoice_amount_usd: final_total, approved_total_usd: approved_total,\n    next_service_reminder: reminder, review_request: true,\n    customer_message: `Hi ${e.name || ''}, your ${e.vehicle || 'car'} is ready for pickup. Total: $${final_total} (before tax), exactly as approved.${reminder ? ' We will remind you when the next service is due around ' + reminder + '.' : ''} If everything feels right, a quick Google review helps us a lot. Anything not right? Reply here and the owner will fix it.`,\n    owner_note: `Job ${e.estimate_id || ''} completed, invoice $${final_total} within approved $${approved_total}; pickup + review sent${reminder ? '; next-service reminder ' + reminder : ''}.` };\n}\nreturn [{ json: { estimate_id: e.estimate_id || null, completed, ...out } }];"
+      },
+      "id": "8e1ecf41-e84c-48f3-9dec-8a89d9756c7f",
+      "name": "Billing Guard + Pickup",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        800
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "6f039a94-eedf-46bc-8394-2a38a33e8dc9",
+      "name": "Respond Job",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        800
+      ]
+    }
+  ],
+  "connections": {
+    "Estimate Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate + Tier Estimate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate + Tier Estimate": {
+      "main": [
+        [
+          {
+            "node": "Valid Estimate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Estimate?": {
+      "main": [
+        [
+          {
+            "node": "Send Tiered Estimate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Hold Estimate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Tiered Estimate": {
+      "main": [
+        [
+          {
+            "node": "Respond Estimate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hold Estimate": {
+      "main": [
+        [
+          {
+            "node": "Respond Held",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approval Reply Webhook": {
+      "main": [
+        [
+          {
+            "node": "Handle Approval Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handle Approval Reply": {
+      "main": [
+        [
+          {
+            "node": "Respond Approval",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Follow-up Webhook": {
+      "main": [
+        [
+          {
+            "node": "Declined Follow-up",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Declined Follow-up": {
+      "main": [
+        [
+          {
+            "node": "Respond Follow-up",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Job Complete Webhook": {
+      "main": [
+        [
+          {
+            "node": "Billing Guard + Pickup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Billing Guard + Pickup": {
+      "main": [
+        [
+          {
+            "node": "Respond Job",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
