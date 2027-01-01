@@ -1,0 +1,662 @@
+{
+  "name": "Salon Chair Recovery (Ahmer Ali)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "salon-booking",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "564fbae8-5903-4039-9a32-324732e0d785",
+      "name": "Booking Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "salon-booking"
+    },
+    {
+      "parameters": {
+        "jsCode": "const SERVICE_INTERVAL_DAYS = { haircut: 28, colour: 42, facial: 30, beard: 14, manicure: 21, keratin: 90 };\nconst QUIET_START = 21; // 9pm local\nconst QUIET_END = 9;    // 9am local\nconst OFFER_WINDOW_MINUTES = 30;\nfunction inQuietHours(hour) { return hour >= QUIET_START || hour < QUIET_END; }\nfunction reminderDue(appt, nowMs) {\n  if (!['booked', 'confirmed'].includes(appt.status)) return null;\n  const mins = (appt.startMs - nowMs) / 60000;\n  if (mins <= 120 && mins > 0 && !appt.reminded2h) return 'T-2h';\n  if (mins <= 1440 && mins > 120 && !appt.reminded24h) return 'T-24h';\n  return null;\n}\nfunction parseReply(text) {\n  const t = String(text || '').trim().toUpperCase();\n  if (t === 'STOP') return 'stop';\n  if (['CONFIRM', 'YES', 'OK', 'AA JAUNGA', 'AA JAUNGI'].includes(t)) return 'confirm';\n  if (['CANCEL', 'NAHI', 'NAHI AA SAKTA', 'NAHI AA SAKTI'].includes(t)) return 'cancel';\n  if (['RESCHEDULE', 'TIME CHANGE', 'KAL'].includes(t)) return 'reschedule';\n  if (/(allergy|rash|burn|complaint|shikayat|bridal|dulhan|party booking)/i.test(t)) return 'handoff';\n  return 'unknown';\n}\nfunction matchWaitlist(slot, waitlist) {\n  return waitlist.filter(w =>\n    w.status === 'waiting' && !w.optedOut &&\n    w.serviceFamily === slot.serviceFamily &&\n    (!w.stylistId || w.stylistId === slot.stylistId) &&\n    slot.startMs >= w.earliestMs && slot.startMs <= w.latestMs\n  ).sort((a, b) => a.joinedMs - b.joinedMs);\n}\nfunction claimSlot(slot, clientId, nowMs) {\n  if (slot.status !== 'open') return { ok: false, reason: 'slot_' + slot.status };\n  if (nowMs > slot.offerExpiresMs) return { ok: false, reason: 'offer_expired' };\n  slot.status = 'locked';\n  slot.lockedBy = clientId;\n  return { ok: true };\n}\nfunction rebookDue(visit, nowMs) {\n  if (visit.rebooked || visit.optedOut) return false;\n  const interval = SERVICE_INTERVAL_DAYS[visit.serviceFamily];\n  if (!interval) return false;\n  const dueMs = visit.completedMs + (interval - 5) * 86400000;\n  return nowMs >= dueMs && nowMs <= visit.completedMs + (interval + 14) * 86400000;\n}\nfunction winbackDue(client, nowMs) {\n  if (client.optedOut || client.winbackTouches >= 2) return false;\n  const days = (nowMs - client.lastVisitMs) / 86400000;\n  if (client.winbackTouches === 0) return days >= 60 && days < 90;\n  return days >= 90;\n}\nfunction depositFlag(client) {\n  // Staff decide; the system only flags. Never auto-charges.\n  return client.noShowCount >= 2 ? 'deposit_recommended' : null;\n}\nfunction priceFor(menu, serviceId, stylistLevel) {\n  const row = menu.find(m => m.serviceId === serviceId && m.stylistLevel === stylistLevel);\n  return row ? row.pricePkr : null; // null => staff quote, never invent\n}\nfunction canMessage(client, hour) {\n  return !client.optedOut && !inQuietHours(hour);\n}\nconst fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nfunction localHour(b, nowMs) {\n  if (Number.isInteger(b.local_hour) && b.local_hour >= 0 && b.local_hour <= 23) return b.local_hour;\n  try {\n    return Number(new Intl.DateTimeFormat('en-GB',\n      { timeZone: 'Asia/Karachi', hour: 'numeric', hour12: false })\n      .format(new Date(nowMs))) % 24;\n  } catch (e) { return new Date(nowMs).getHours(); }\n}\nfunction whenText(startMs) {\n  try {\n    return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi',\n      weekday: 'short', day: 'numeric', month: 'short',\n      hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(startMs));\n  } catch (e) { return new Date(startMs).toISOString(); }\n}\nfunction normMenu(raw) {\n  if (!Array.isArray(raw)) return [];\n  return raw.map(m => ({\n    serviceId: m.serviceId || m.service_id || null,\n    stylistLevel: m.stylistLevel || m.stylist_level || null,\n    pricePkr: (m.pricePkr !== undefined ? m.pricePkr : m.price_pkr),\n  })).filter(m => m.serviceId && m.stylistLevel && isPkr(m.pricePkr) && m.pricePkr > 0);\n}\nfunction menuPrice(menu, serviceId, stylistLevel) {\n  if (!serviceId || !stylistLevel) return null;\n  const p = priceFor(menu, serviceId, stylistLevel);\n  return (isPkr(p) && p > 0) ? p : null;\n}\nconst priceLine = p => (p !== null && p !== undefined)\n  ? ' Price from the salon menu: ' + fmt(p) + '.'\n  : ' Staff will confirm the price with you.';\nconst replyLine = 'Reply CONFIRM to confirm, CANCEL if you cannot come, ' +\n  'RESCHEDULE for a new time, or STOP to opt out.';\n// 1) Booking intake. The salon / dashboard sends: client name, PK phone,\n// service id + family, stylist id + level, start time, the salon menu\n// rows, and the client's no-show count. Price is looked up in that menu\n// only; a missing row means staff quote. Deposit is flagged for staff,\n// never charged by the system.\nconst b = $input.first().json.body || $input.first().json;\nconst nowMs = Number.isFinite(b.now_ms) ? b.now_ms : Date.now();\nconst msg = String(b.message || b.text || '').trim();\nconst opt_out = parseReply(msg) === 'stop';\nconst { phone, valid: phone_valid } = normPhone(b.phone || b.client_phone || b.from);\nconst client_name = String(b.client_name || b.name || '').trim().slice(0, 80);\nconst salon_name = String(b.salon_name || 'the salon').trim().slice(0, 80) || 'the salon';\nconst service_id = b.service_id || b.serviceId || null;\nconst service_family = String(b.service_family || b.serviceFamily || '').trim().toLowerCase() || null;\nconst stylist_id = b.stylist_id || b.stylistId || null;\nconst stylist_level = b.stylist_level || b.stylistLevel || null;\nlet start_ms = Number.isFinite(b.start_ms) ? b.start_ms\n  : (Number.isFinite(b.startMs) ? b.startMs : null);\nif (start_ms === null && b.start_at) {\n  const t = Date.parse(b.start_at);\n  start_ms = Number.isNaN(t) ? null : t;\n}\nconst menu = normMenu(b.menu);\nconst price_pkr = menuPrice(menu, service_id, stylist_level);\nconst no_show_count = Number.isInteger(b.no_show_count) && b.no_show_count >= 0\n  ? b.no_show_count : 0;\nconst deposit_flag = depositFlag({ noShowCount: no_show_count });\nconst opted_out = b.opted_out === true || b.optedOut === true || opt_out;\nconst errors = [];\nif (!phone_valid) errors.push('valid Pakistani client mobile number missing (+92 / 03xx)');\nif (!client_name) errors.push('client name missing');\nif (!service_family || !SERVICE_INTERVAL_DAYS[service_family]) errors.push('unknown service family');\nif (start_ms === null) errors.push('appointment start time missing');\nelse if (start_ms <= nowMs) errors.push('appointment start time is in the past');\nreturn [{ json: {\n  appointment_id: String(b.appointment_id || b.id ||\n    ('SAL-' + Date.now().toString(36).toUpperCase())),\n  client_name, client_first_name: firstName(client_name), salon_name,\n  phone, phone_valid, service_id, service_family, stylist_id, stylist_level,\n  start_ms, price_pkr,\n  price_source: price_pkr !== null ? 'salon_menu' : 'staff_quote_needed',\n  no_show_count, deposit_flag, deposit_charged: false,\n  opted_out, opt_out, local_hour: localHour(b, nowMs), now_ms: nowMs,\n  valid: errors.length === 0 && !opt_out, errors,\n  received_at: new Date(nowMs).toISOString(),\n} }];"
+      },
+      "id": "bd5b3d42-68d3-494f-a060-cff07c0861ec",
+      "name": "Validate Booking",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "ddef21e2-f735-41d6-a9e0-dfa832ffba22",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "17db346d-3146-49f8-9ffe-1149b302109c",
+      "name": "Valid Booking?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const SERVICE_INTERVAL_DAYS = { haircut: 28, colour: 42, facial: 30, beard: 14, manicure: 21, keratin: 90 };\nconst QUIET_START = 21; // 9pm local\nconst QUIET_END = 9;    // 9am local\nconst OFFER_WINDOW_MINUTES = 30;\nfunction inQuietHours(hour) { return hour >= QUIET_START || hour < QUIET_END; }\nfunction reminderDue(appt, nowMs) {\n  if (!['booked', 'confirmed'].includes(appt.status)) return null;\n  const mins = (appt.startMs - nowMs) / 60000;\n  if (mins <= 120 && mins > 0 && !appt.reminded2h) return 'T-2h';\n  if (mins <= 1440 && mins > 120 && !appt.reminded24h) return 'T-24h';\n  return null;\n}\nfunction parseReply(text) {\n  const t = String(text || '').trim().toUpperCase();\n  if (t === 'STOP') return 'stop';\n  if (['CONFIRM', 'YES', 'OK', 'AA JAUNGA', 'AA JAUNGI'].includes(t)) return 'confirm';\n  if (['CANCEL', 'NAHI', 'NAHI AA SAKTA', 'NAHI AA SAKTI'].includes(t)) return 'cancel';\n  if (['RESCHEDULE', 'TIME CHANGE', 'KAL'].includes(t)) return 'reschedule';\n  if (/(allergy|rash|burn|complaint|shikayat|bridal|dulhan|party booking)/i.test(t)) return 'handoff';\n  return 'unknown';\n}\nfunction matchWaitlist(slot, waitlist) {\n  return waitlist.filter(w =>\n    w.status === 'waiting' && !w.optedOut &&\n    w.serviceFamily === slot.serviceFamily &&\n    (!w.stylistId || w.stylistId === slot.stylistId) &&\n    slot.startMs >= w.earliestMs && slot.startMs <= w.latestMs\n  ).sort((a, b) => a.joinedMs - b.joinedMs);\n}\nfunction claimSlot(slot, clientId, nowMs) {\n  if (slot.status !== 'open') return { ok: false, reason: 'slot_' + slot.status };\n  if (nowMs > slot.offerExpiresMs) return { ok: false, reason: 'offer_expired' };\n  slot.status = 'locked';\n  slot.lockedBy = clientId;\n  return { ok: true };\n}\nfunction rebookDue(visit, nowMs) {\n  if (visit.rebooked || visit.optedOut) return false;\n  const interval = SERVICE_INTERVAL_DAYS[visit.serviceFamily];\n  if (!interval) return false;\n  const dueMs = visit.completedMs + (interval - 5) * 86400000;\n  return nowMs >= dueMs && nowMs <= visit.completedMs + (interval + 14) * 86400000;\n}\nfunction winbackDue(client, nowMs) {\n  if (client.optedOut || client.winbackTouches >= 2) return false;\n  const days = (nowMs - client.lastVisitMs) / 86400000;\n  if (client.winbackTouches === 0) return days >= 60 && days < 90;\n  return days >= 90;\n}\nfunction depositFlag(client) {\n  // Staff decide; the system only flags. Never auto-charges.\n  return client.noShowCount >= 2 ? 'deposit_recommended' : null;\n}\nfunction priceFor(menu, serviceId, stylistLevel) {\n  const row = menu.find(m => m.serviceId === serviceId && m.stylistLevel === stylistLevel);\n  return row ? row.pricePkr : null; // null => staff quote, never invent\n}\nfunction canMessage(client, hour) {\n  return !client.optedOut && !inQuietHours(hour);\n}\nconst fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nfunction localHour(b, nowMs) {\n  if (Number.isInteger(b.local_hour) && b.local_hour >= 0 && b.local_hour <= 23) return b.local_hour;\n  try {\n    return Number(new Intl.DateTimeFormat('en-GB',\n      { timeZone: 'Asia/Karachi', hour: 'numeric', hour12: false })\n      .format(new Date(nowMs))) % 24;\n  } catch (e) { return new Date(nowMs).getHours(); }\n}\nfunction whenText(startMs) {\n  try {\n    return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi',\n      weekday: 'short', day: 'numeric', month: 'short',\n      hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(startMs));\n  } catch (e) { return new Date(startMs).toISOString(); }\n}\nfunction normMenu(raw) {\n  if (!Array.isArray(raw)) return [];\n  return raw.map(m => ({\n    serviceId: m.serviceId || m.service_id || null,\n    stylistLevel: m.stylistLevel || m.stylist_level || null,\n    pricePkr: (m.pricePkr !== undefined ? m.pricePkr : m.price_pkr),\n  })).filter(m => m.serviceId && m.stylistLevel && isPkr(m.pricePkr) && m.pricePkr > 0);\n}\nfunction menuPrice(menu, serviceId, stylistLevel) {\n  if (!serviceId || !stylistLevel) return null;\n  const p = priceFor(menu, serviceId, stylistLevel);\n  return (isPkr(p) && p > 0) ? p : null;\n}\nconst priceLine = p => (p !== null && p !== undefined)\n  ? ' Price from the salon menu: ' + fmt(p) + '.'\n  : ' Staff will confirm the price with you.';\nconst replyLine = 'Reply CONFIRM to confirm, CANCEL if you cannot come, ' +\n  'RESCHEDULE for a new time, or STOP to opt out.';\n// 2) Booking confirmation. Price line only from the salon menu; missing\n// menu row = staff quote line and a staff task. A deposit flag raises a\n// staff decision task and is never mentioned as a charge to the client.\nconst j = $input.first().json;\nconst staff_tasks = [];\nif (j.price_pkr === null) staff_tasks.push({ type: 'price_quote', priority: 'normal',\n  ref_id: j.appointment_id, phone: j.phone,\n  title: 'No menu price for this service and stylist level - staff to quote the client' });\nif (j.deposit_flag) staff_tasks.push({ type: 'deposit_decision', priority: 'normal',\n  ref_id: j.appointment_id, phone: j.phone,\n  title: 'Repeat no-show - staff decide on deposit (system never charges)' });\nconst quiet = inQuietHours(j.local_hour);\nconst maySend = canMessage({ optedOut: j.opted_out }, j.local_hour);\nreturn [{ json: { ...j, status: 'BOOKED', staff_tasks,\n  message_kind: 'proactive',\n  message_deferred: !maySend,\n  defer_reason: j.opted_out ? 'client opted out' : (quiet ? 'quiet hours 21:00-09:00' : null),\n  client_message: maySend\n    ? `Assalamualaikum ${j.client_first_name}, your ${j.service_family} appointment at ${j.salon_name} is booked for ${whenText(j.start_ms)}.${priceLine(j.price_pkr)}\\n${replyLine}`\n    : null,\n  staff_alert: `[BOOKED] ${j.appointment_id}: ${j.client_name}, ${j.phone}, ${j.service_family} on ${whenText(j.start_ms)}${j.price_pkr !== null ? ', menu price ' + fmt(j.price_pkr) : ', no menu price - staff quote needed'}${j.deposit_flag ? '. Deposit flagged for staff decision, nothing charged' : ''}.`,\n} }];"
+      },
+      "id": "767d9e27-6006-47ea-b22f-6cc18c578c7b",
+      "name": "Booking Confirmation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const SERVICE_INTERVAL_DAYS = { haircut: 28, colour: 42, facial: 30, beard: 14, manicure: 21, keratin: 90 };\nconst QUIET_START = 21; // 9pm local\nconst QUIET_END = 9;    // 9am local\nconst OFFER_WINDOW_MINUTES = 30;\nfunction inQuietHours(hour) { return hour >= QUIET_START || hour < QUIET_END; }\nfunction reminderDue(appt, nowMs) {\n  if (!['booked', 'confirmed'].includes(appt.status)) return null;\n  const mins = (appt.startMs - nowMs) / 60000;\n  if (mins <= 120 && mins > 0 && !appt.reminded2h) return 'T-2h';\n  if (mins <= 1440 && mins > 120 && !appt.reminded24h) return 'T-24h';\n  return null;\n}\nfunction parseReply(text) {\n  const t = String(text || '').trim().toUpperCase();\n  if (t === 'STOP') return 'stop';\n  if (['CONFIRM', 'YES', 'OK', 'AA JAUNGA', 'AA JAUNGI'].includes(t)) return 'confirm';\n  if (['CANCEL', 'NAHI', 'NAHI AA SAKTA', 'NAHI AA SAKTI'].includes(t)) return 'cancel';\n  if (['RESCHEDULE', 'TIME CHANGE', 'KAL'].includes(t)) return 'reschedule';\n  if (/(allergy|rash|burn|complaint|shikayat|bridal|dulhan|party booking)/i.test(t)) return 'handoff';\n  return 'unknown';\n}\nfunction matchWaitlist(slot, waitlist) {\n  return waitlist.filter(w =>\n    w.status === 'waiting' && !w.optedOut &&\n    w.serviceFamily === slot.serviceFamily &&\n    (!w.stylistId || w.stylistId === slot.stylistId) &&\n    slot.startMs >= w.earliestMs && slot.startMs <= w.latestMs\n  ).sort((a, b) => a.joinedMs - b.joinedMs);\n}\nfunction claimSlot(slot, clientId, nowMs) {\n  if (slot.status !== 'open') return { ok: false, reason: 'slot_' + slot.status };\n  if (nowMs > slot.offerExpiresMs) return { ok: false, reason: 'offer_expired' };\n  slot.status = 'locked';\n  slot.lockedBy = clientId;\n  return { ok: true };\n}\nfunction rebookDue(visit, nowMs) {\n  if (visit.rebooked || visit.optedOut) return false;\n  const interval = SERVICE_INTERVAL_DAYS[visit.serviceFamily];\n  if (!interval) return false;\n  const dueMs = visit.completedMs + (interval - 5) * 86400000;\n  return nowMs >= dueMs && nowMs <= visit.completedMs + (interval + 14) * 86400000;\n}\nfunction winbackDue(client, nowMs) {\n  if (client.optedOut || client.winbackTouches >= 2) return false;\n  const days = (nowMs - client.lastVisitMs) / 86400000;\n  if (client.winbackTouches === 0) return days >= 60 && days < 90;\n  return days >= 90;\n}\nfunction depositFlag(client) {\n  // Staff decide; the system only flags. Never auto-charges.\n  return client.noShowCount >= 2 ? 'deposit_recommended' : null;\n}\nfunction priceFor(menu, serviceId, stylistLevel) {\n  const row = menu.find(m => m.serviceId === serviceId && m.stylistLevel === stylistLevel);\n  return row ? row.pricePkr : null; // null => staff quote, never invent\n}\nfunction canMessage(client, hour) {\n  return !client.optedOut && !inQuietHours(hour);\n}\nconst fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nfunction localHour(b, nowMs) {\n  if (Number.isInteger(b.local_hour) && b.local_hour >= 0 && b.local_hour <= 23) return b.local_hour;\n  try {\n    return Number(new Intl.DateTimeFormat('en-GB',\n      { timeZone: 'Asia/Karachi', hour: 'numeric', hour12: false })\n      .format(new Date(nowMs))) % 24;\n  } catch (e) { return new Date(nowMs).getHours(); }\n}\nfunction whenText(startMs) {\n  try {\n    return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi',\n      weekday: 'short', day: 'numeric', month: 'short',\n      hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(startMs));\n  } catch (e) { return new Date(startMs).toISOString(); }\n}\nfunction normMenu(raw) {\n  if (!Array.isArray(raw)) return [];\n  return raw.map(m => ({\n    serviceId: m.serviceId || m.service_id || null,\n    stylistLevel: m.stylistLevel || m.stylist_level || null,\n    pricePkr: (m.pricePkr !== undefined ? m.pricePkr : m.price_pkr),\n  })).filter(m => m.serviceId && m.stylistLevel && isPkr(m.pricePkr) && m.pricePkr > 0);\n}\nfunction menuPrice(menu, serviceId, stylistLevel) {\n  if (!serviceId || !stylistLevel) return null;\n  const p = priceFor(menu, serviceId, stylistLevel);\n  return (isPkr(p) && p > 0) ? p : null;\n}\nconst priceLine = p => (p !== null && p !== undefined)\n  ? ' Price from the salon menu: ' + fmt(p) + '.'\n  : ' Staff will confirm the price with you.';\nconst replyLine = 'Reply CONFIRM to confirm, CANCEL if you cannot come, ' +\n  'RESCHEDULE for a new time, or STOP to opt out.';\n// WhatsApp send placeholder. Shapes and queues the outbound payload only:\n// no credentials are held here and no external call is made. At go-live,\n// replace this node with the WhatsApp Business API send using the salon\n// number and approved templates. Proactive messages are re-checked\n// against STOP and quiet hours here as a second guard; a STOP\n// acknowledgement and direct replies to an inbound message still go out.\nconst j = $input.first().json;\nconst text = j.client_message || null;\nconst kind = j.message_kind || 'proactive';\nconst hour = Number.isInteger(j.local_hour) ? j.local_hour : localHour(j, Date.now());\nlet send_status, reason = null;\nif (!text) { send_status = 'not_sent'; reason = j.reason || j.defer_reason || 'no message to send'; }\nelse if (j.opted_out === true && kind !== 'stop_ack') {\n  send_status = 'not_sent'; reason = 'client opted out (STOP)';\n} else if (kind === 'proactive' && inQuietHours(hour)) {\n  send_status = 'not_sent'; reason = 'quiet hours 21:00-09:00';\n} else { send_status = 'queued_for_whatsapp_api'; }\nreturn [{ json: { ...j, whatsapp: {\n  channel: 'whatsapp', to: j.phone || null, text,\n  message_kind: kind, send_status, reason,\n  credentials_included: false,\n  requires_at_go_live: 'salon WhatsApp Business API number and approved Meta templates',\n} } }];"
+      },
+      "id": "9bfb2540-16d8-41dd-af8d-4de190933056",
+      "name": "WhatsApp Send Booking",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "b497c785-9c21-4cfe-b975-073b292f6f4d",
+      "name": "Respond Booking",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const SERVICE_INTERVAL_DAYS = { haircut: 28, colour: 42, facial: 30, beard: 14, manicure: 21, keratin: 90 };\nconst QUIET_START = 21; // 9pm local\nconst QUIET_END = 9;    // 9am local\nconst OFFER_WINDOW_MINUTES = 30;\nfunction inQuietHours(hour) { return hour >= QUIET_START || hour < QUIET_END; }\nfunction reminderDue(appt, nowMs) {\n  if (!['booked', 'confirmed'].includes(appt.status)) return null;\n  const mins = (appt.startMs - nowMs) / 60000;\n  if (mins <= 120 && mins > 0 && !appt.reminded2h) return 'T-2h';\n  if (mins <= 1440 && mins > 120 && !appt.reminded24h) return 'T-24h';\n  return null;\n}\nfunction parseReply(text) {\n  const t = String(text || '').trim().toUpperCase();\n  if (t === 'STOP') return 'stop';\n  if (['CONFIRM', 'YES', 'OK', 'AA JAUNGA', 'AA JAUNGI'].includes(t)) return 'confirm';\n  if (['CANCEL', 'NAHI', 'NAHI AA SAKTA', 'NAHI AA SAKTI'].includes(t)) return 'cancel';\n  if (['RESCHEDULE', 'TIME CHANGE', 'KAL'].includes(t)) return 'reschedule';\n  if (/(allergy|rash|burn|complaint|shikayat|bridal|dulhan|party booking)/i.test(t)) return 'handoff';\n  return 'unknown';\n}\nfunction matchWaitlist(slot, waitlist) {\n  return waitlist.filter(w =>\n    w.status === 'waiting' && !w.optedOut &&\n    w.serviceFamily === slot.serviceFamily &&\n    (!w.stylistId || w.stylistId === slot.stylistId) &&\n    slot.startMs >= w.earliestMs && slot.startMs <= w.latestMs\n  ).sort((a, b) => a.joinedMs - b.joinedMs);\n}\nfunction claimSlot(slot, clientId, nowMs) {\n  if (slot.status !== 'open') return { ok: false, reason: 'slot_' + slot.status };\n  if (nowMs > slot.offerExpiresMs) return { ok: false, reason: 'offer_expired' };\n  slot.status = 'locked';\n  slot.lockedBy = clientId;\n  return { ok: true };\n}\nfunction rebookDue(visit, nowMs) {\n  if (visit.rebooked || visit.optedOut) return false;\n  const interval = SERVICE_INTERVAL_DAYS[visit.serviceFamily];\n  if (!interval) return false;\n  const dueMs = visit.completedMs + (interval - 5) * 86400000;\n  return nowMs >= dueMs && nowMs <= visit.completedMs + (interval + 14) * 86400000;\n}\nfunction winbackDue(client, nowMs) {\n  if (client.optedOut || client.winbackTouches >= 2) return false;\n  const days = (nowMs - client.lastVisitMs) / 86400000;\n  if (client.winbackTouches === 0) return days >= 60 && days < 90;\n  return days >= 90;\n}\nfunction depositFlag(client) {\n  // Staff decide; the system only flags. Never auto-charges.\n  return client.noShowCount >= 2 ? 'deposit_recommended' : null;\n}\nfunction priceFor(menu, serviceId, stylistLevel) {\n  const row = menu.find(m => m.serviceId === serviceId && m.stylistLevel === stylistLevel);\n  return row ? row.pricePkr : null; // null => staff quote, never invent\n}\nfunction canMessage(client, hour) {\n  return !client.optedOut && !inQuietHours(hour);\n}\nconst fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nfunction localHour(b, nowMs) {\n  if (Number.isInteger(b.local_hour) && b.local_hour >= 0 && b.local_hour <= 23) return b.local_hour;\n  try {\n    return Number(new Intl.DateTimeFormat('en-GB',\n      { timeZone: 'Asia/Karachi', hour: 'numeric', hour12: false })\n      .format(new Date(nowMs))) % 24;\n  } catch (e) { return new Date(nowMs).getHours(); }\n}\nfunction whenText(startMs) {\n  try {\n    return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi',\n      weekday: 'short', day: 'numeric', month: 'short',\n      hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(startMs));\n  } catch (e) { return new Date(startMs).toISOString(); }\n}\nfunction normMenu(raw) {\n  if (!Array.isArray(raw)) return [];\n  return raw.map(m => ({\n    serviceId: m.serviceId || m.service_id || null,\n    stylistLevel: m.stylistLevel || m.stylist_level || null,\n    pricePkr: (m.pricePkr !== undefined ? m.pricePkr : m.price_pkr),\n  })).filter(m => m.serviceId && m.stylistLevel && isPkr(m.pricePkr) && m.pricePkr > 0);\n}\nfunction menuPrice(menu, serviceId, stylistLevel) {\n  if (!serviceId || !stylistLevel) return null;\n  const p = priceFor(menu, serviceId, stylistLevel);\n  return (isPkr(p) && p > 0) ? p : null;\n}\nconst priceLine = p => (p !== null && p !== undefined)\n  ? ' Price from the salon menu: ' + fmt(p) + '.'\n  : ' Staff will confirm the price with you.';\nconst replyLine = 'Reply CONFIRM to confirm, CANCEL if you cannot come, ' +\n  'RESCHEDULE for a new time, or STOP to opt out.';\n// 2b) Held booking: nothing guessed, staff task raised. STOP at intake\n// opts the client out instantly.\nconst j = $input.first().json;\nif (j.opt_out) return [{ json: { ...j, status: 'OPTED_OUT', message_kind: 'stop_ack',\n  staff_tasks: [],\n  client_message: 'You have been unsubscribed from salon messages. Reply START anytime to opt back in, or contact the salon directly.' } }];\nconst mayMessage = j.phone_valid && !j.opted_out && !inQuietHours(j.local_hour);\nreturn [{ json: { ...j, status: 'NEEDS_DETAILS', message_kind: 'proactive',\n  staff_tasks: [{ type: 'fix_details', priority: 'normal', ref_id: j.appointment_id,\n    phone: j.phone,\n    title: 'Fix booking details: ' + j.errors.join('; ') }],\n  staff_alert: `[BOOKING HELD] ${j.appointment_id} not confirmed: ${j.errors.join('; ')}. Fix and resend - nothing was guessed.`,\n  client_message: mayMessage\n    ? 'Assalamualaikum, the salon is setting up your appointment and will confirm shortly.'\n    : null } }];"
+      },
+      "id": "398e9247-e2fe-4e65-8e7b-715d4263dd2c",
+      "name": "Hold Booking",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const SERVICE_INTERVAL_DAYS = { haircut: 28, colour: 42, facial: 30, beard: 14, manicure: 21, keratin: 90 };\nconst QUIET_START = 21; // 9pm local\nconst QUIET_END = 9;    // 9am local\nconst OFFER_WINDOW_MINUTES = 30;\nfunction inQuietHours(hour) { return hour >= QUIET_START || hour < QUIET_END; }\nfunction reminderDue(appt, nowMs) {\n  if (!['booked', 'confirmed'].includes(appt.status)) return null;\n  const mins = (appt.startMs - nowMs) / 60000;\n  if (mins <= 120 && mins > 0 && !appt.reminded2h) return 'T-2h';\n  if (mins <= 1440 && mins > 120 && !appt.reminded24h) return 'T-24h';\n  return null;\n}\nfunction parseReply(text) {\n  const t = String(text || '').trim().toUpperCase();\n  if (t === 'STOP') return 'stop';\n  if (['CONFIRM', 'YES', 'OK', 'AA JAUNGA', 'AA JAUNGI'].includes(t)) return 'confirm';\n  if (['CANCEL', 'NAHI', 'NAHI AA SAKTA', 'NAHI AA SAKTI'].includes(t)) return 'cancel';\n  if (['RESCHEDULE', 'TIME CHANGE', 'KAL'].includes(t)) return 'reschedule';\n  if (/(allergy|rash|burn|complaint|shikayat|bridal|dulhan|party booking)/i.test(t)) return 'handoff';\n  return 'unknown';\n}\nfunction matchWaitlist(slot, waitlist) {\n  return waitlist.filter(w =>\n    w.status === 'waiting' && !w.optedOut &&\n    w.serviceFamily === slot.serviceFamily &&\n    (!w.stylistId || w.stylistId === slot.stylistId) &&\n    slot.startMs >= w.earliestMs && slot.startMs <= w.latestMs\n  ).sort((a, b) => a.joinedMs - b.joinedMs);\n}\nfunction claimSlot(slot, clientId, nowMs) {\n  if (slot.status !== 'open') return { ok: false, reason: 'slot_' + slot.status };\n  if (nowMs > slot.offerExpiresMs) return { ok: false, reason: 'offer_expired' };\n  slot.status = 'locked';\n  slot.lockedBy = clientId;\n  return { ok: true };\n}\nfunction rebookDue(visit, nowMs) {\n  if (visit.rebooked || visit.optedOut) return false;\n  const interval = SERVICE_INTERVAL_DAYS[visit.serviceFamily];\n  if (!interval) return false;\n  const dueMs = visit.completedMs + (interval - 5) * 86400000;\n  return nowMs >= dueMs && nowMs <= visit.completedMs + (interval + 14) * 86400000;\n}\nfunction winbackDue(client, nowMs) {\n  if (client.optedOut || client.winbackTouches >= 2) return false;\n  const days = (nowMs - client.lastVisitMs) / 86400000;\n  if (client.winbackTouches === 0) return days >= 60 && days < 90;\n  return days >= 90;\n}\nfunction depositFlag(client) {\n  // Staff decide; the system only flags. Never auto-charges.\n  return client.noShowCount >= 2 ? 'deposit_recommended' : null;\n}\nfunction priceFor(menu, serviceId, stylistLevel) {\n  const row = menu.find(m => m.serviceId === serviceId && m.stylistLevel === stylistLevel);\n  return row ? row.pricePkr : null; // null => staff quote, never invent\n}\nfunction canMessage(client, hour) {\n  return !client.optedOut && !inQuietHours(hour);\n}\nconst fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nfunction localHour(b, nowMs) {\n  if (Number.isInteger(b.local_hour) && b.local_hour >= 0 && b.local_hour <= 23) return b.local_hour;\n  try {\n    return Number(new Intl.DateTimeFormat('en-GB',\n      { timeZone: 'Asia/Karachi', hour: 'numeric', hour12: false })\n      .format(new Date(nowMs))) % 24;\n  } catch (e) { return new Date(nowMs).getHours(); }\n}\nfunction whenText(startMs) {\n  try {\n    return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi',\n      weekday: 'short', day: 'numeric', month: 'short',\n      hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(startMs));\n  } catch (e) { return new Date(startMs).toISOString(); }\n}\nfunction normMenu(raw) {\n  if (!Array.isArray(raw)) return [];\n  return raw.map(m => ({\n    serviceId: m.serviceId || m.service_id || null,\n    stylistLevel: m.stylistLevel || m.stylist_level || null,\n    pricePkr: (m.pricePkr !== undefined ? m.pricePkr : m.price_pkr),\n  })).filter(m => m.serviceId && m.stylistLevel && isPkr(m.pricePkr) && m.pricePkr > 0);\n}\nfunction menuPrice(menu, serviceId, stylistLevel) {\n  if (!serviceId || !stylistLevel) return null;\n  const p = priceFor(menu, serviceId, stylistLevel);\n  return (isPkr(p) && p > 0) ? p : null;\n}\nconst priceLine = p => (p !== null && p !== undefined)\n  ? ' Price from the salon menu: ' + fmt(p) + '.'\n  : ' Staff will confirm the price with you.';\nconst replyLine = 'Reply CONFIRM to confirm, CANCEL if you cannot come, ' +\n  'RESCHEDULE for a new time, or STOP to opt out.';\n// WhatsApp send placeholder. Shapes and queues the outbound payload only:\n// no credentials are held here and no external call is made. At go-live,\n// replace this node with the WhatsApp Business API send using the salon\n// number and approved templates. Proactive messages are re-checked\n// against STOP and quiet hours here as a second guard; a STOP\n// acknowledgement and direct replies to an inbound message still go out.\nconst j = $input.first().json;\nconst text = j.client_message || null;\nconst kind = j.message_kind || 'proactive';\nconst hour = Number.isInteger(j.local_hour) ? j.local_hour : localHour(j, Date.now());\nlet send_status, reason = null;\nif (!text) { send_status = 'not_sent'; reason = j.reason || j.defer_reason || 'no message to send'; }\nelse if (j.opted_out === true && kind !== 'stop_ack') {\n  send_status = 'not_sent'; reason = 'client opted out (STOP)';\n} else if (kind === 'proactive' && inQuietHours(hour)) {\n  send_status = 'not_sent'; reason = 'quiet hours 21:00-09:00';\n} else { send_status = 'queued_for_whatsapp_api'; }\nreturn [{ json: { ...j, whatsapp: {\n  channel: 'whatsapp', to: j.phone || null, text,\n  message_kind: kind, send_status, reason,\n  credentials_included: false,\n  requires_at_go_live: 'salon WhatsApp Business API number and approved Meta templates',\n} } }];"
+      },
+      "id": "1c64a0f7-6686-4582-9830-500f91901589",
+      "name": "WhatsApp Send Held Booking",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "f21fb70b-7419-4fb3-9655-2c9e151ecc17",
+      "name": "Respond Held Booking",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "*/15 * * * *"
+            }
+          ]
+        }
+      },
+      "id": "765eb90c-c565-4770-811b-e3dc0da9bc19",
+      "name": "Reminder Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "salon-reminder",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "667b1caa-7932-45f5-bf98-eec21d6147c7",
+      "name": "Reminder Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        480
+      ],
+      "webhookId": "salon-reminder"
+    },
+    {
+      "parameters": {
+        "jsCode": "const SERVICE_INTERVAL_DAYS = { haircut: 28, colour: 42, facial: 30, beard: 14, manicure: 21, keratin: 90 };\nconst QUIET_START = 21; // 9pm local\nconst QUIET_END = 9;    // 9am local\nconst OFFER_WINDOW_MINUTES = 30;\nfunction inQuietHours(hour) { return hour >= QUIET_START || hour < QUIET_END; }\nfunction reminderDue(appt, nowMs) {\n  if (!['booked', 'confirmed'].includes(appt.status)) return null;\n  const mins = (appt.startMs - nowMs) / 60000;\n  if (mins <= 120 && mins > 0 && !appt.reminded2h) return 'T-2h';\n  if (mins <= 1440 && mins > 120 && !appt.reminded24h) return 'T-24h';\n  return null;\n}\nfunction parseReply(text) {\n  const t = String(text || '').trim().toUpperCase();\n  if (t === 'STOP') return 'stop';\n  if (['CONFIRM', 'YES', 'OK', 'AA JAUNGA', 'AA JAUNGI'].includes(t)) return 'confirm';\n  if (['CANCEL', 'NAHI', 'NAHI AA SAKTA', 'NAHI AA SAKTI'].includes(t)) return 'cancel';\n  if (['RESCHEDULE', 'TIME CHANGE', 'KAL'].includes(t)) return 'reschedule';\n  if (/(allergy|rash|burn|complaint|shikayat|bridal|dulhan|party booking)/i.test(t)) return 'handoff';\n  return 'unknown';\n}\nfunction matchWaitlist(slot, waitlist) {\n  return waitlist.filter(w =>\n    w.status === 'waiting' && !w.optedOut &&\n    w.serviceFamily === slot.serviceFamily &&\n    (!w.stylistId || w.stylistId === slot.stylistId) &&\n    slot.startMs >= w.earliestMs && slot.startMs <= w.latestMs\n  ).sort((a, b) => a.joinedMs - b.joinedMs);\n}\nfunction claimSlot(slot, clientId, nowMs) {\n  if (slot.status !== 'open') return { ok: false, reason: 'slot_' + slot.status };\n  if (nowMs > slot.offerExpiresMs) return { ok: false, reason: 'offer_expired' };\n  slot.status = 'locked';\n  slot.lockedBy = clientId;\n  return { ok: true };\n}\nfunction rebookDue(visit, nowMs) {\n  if (visit.rebooked || visit.optedOut) return false;\n  const interval = SERVICE_INTERVAL_DAYS[visit.serviceFamily];\n  if (!interval) return false;\n  const dueMs = visit.completedMs + (interval - 5) * 86400000;\n  return nowMs >= dueMs && nowMs <= visit.completedMs + (interval + 14) * 86400000;\n}\nfunction winbackDue(client, nowMs) {\n  if (client.optedOut || client.winbackTouches >= 2) return false;\n  const days = (nowMs - client.lastVisitMs) / 86400000;\n  if (client.winbackTouches === 0) return days >= 60 && days < 90;\n  return days >= 90;\n}\nfunction depositFlag(client) {\n  // Staff decide; the system only flags. Never auto-charges.\n  return client.noShowCount >= 2 ? 'deposit_recommended' : null;\n}\nfunction priceFor(menu, serviceId, stylistLevel) {\n  const row = menu.find(m => m.serviceId === serviceId && m.stylistLevel === stylistLevel);\n  return row ? row.pricePkr : null; // null => staff quote, never invent\n}\nfunction canMessage(client, hour) {\n  return !client.optedOut && !inQuietHours(hour);\n}\nconst fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nfunction localHour(b, nowMs) {\n  if (Number.isInteger(b.local_hour) && b.local_hour >= 0 && b.local_hour <= 23) return b.local_hour;\n  try {\n    return Number(new Intl.DateTimeFormat('en-GB',\n      { timeZone: 'Asia/Karachi', hour: 'numeric', hour12: false })\n      .format(new Date(nowMs))) % 24;\n  } catch (e) { return new Date(nowMs).getHours(); }\n}\nfunction whenText(startMs) {\n  try {\n    return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi',\n      weekday: 'short', day: 'numeric', month: 'short',\n      hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(startMs));\n  } catch (e) { return new Date(startMs).toISOString(); }\n}\nfunction normMenu(raw) {\n  if (!Array.isArray(raw)) return [];\n  return raw.map(m => ({\n    serviceId: m.serviceId || m.service_id || null,\n    stylistLevel: m.stylistLevel || m.stylist_level || null,\n    pricePkr: (m.pricePkr !== undefined ? m.pricePkr : m.price_pkr),\n  })).filter(m => m.serviceId && m.stylistLevel && isPkr(m.pricePkr) && m.pricePkr > 0);\n}\nfunction menuPrice(menu, serviceId, stylistLevel) {\n  if (!serviceId || !stylistLevel) return null;\n  const p = priceFor(menu, serviceId, stylistLevel);\n  return (isPkr(p) && p > 0) ? p : null;\n}\nconst priceLine = p => (p !== null && p !== undefined)\n  ? ' Price from the salon menu: ' + fmt(p) + '.'\n  : ' Staff will confirm the price with you.';\nconst replyLine = 'Reply CONFIRM to confirm, CANCEL if you cannot come, ' +\n  'RESCHEDULE for a new time, or STOP to opt out.';\n// 3) Reminder due check, fired by schedule (every 15 minutes) or the\n// reminder webhook with one appointment record from the dashboard.\n// T-24h window: over 2h and up to 24h before start, not yet reminded.\n// T-2h window: within 2h of start, not yet reminded. Suppressed when\n// the appointment is not booked/confirmed, already reminded, the client\n// opted out, or it is quiet hours (deferred, never sent at night).\nconst b = $input.first().json.body || $input.first().json;\nconst a = b.appointment || b;\nconst nowMs = Number.isFinite(b.now_ms) ? b.now_ms : Date.now();\nconst hour = localHour(b, nowMs);\nconst startMs = Number.isFinite(a.start_ms) ? a.start_ms\n  : (Number.isFinite(a.startMs) ? a.startMs : null);\nconst appt = { status: a.status, startMs,\n  reminded24h: a.reminded24h === true || a.reminded_24h === true,\n  reminded2h: a.reminded2h === true || a.reminded_2h === true };\nconst optedOut = a.opted_out === true || a.optedOut === true || a.status === 'opted_out';\nconst name = firstName(a.client_first_name || a.client_name || a.name) || 'there';\nconst salon = String(a.salon_name || b.salon_name || 'the salon').trim() || 'the salon';\nconst service = String(a.service_family || a.serviceFamily || 'appointment').replace(/_/g, ' ');\nconst menu = normMenu(b.menu || a.menu);\nlet price = menuPrice(menu, a.service_id || a.serviceId, a.stylist_level || a.stylistLevel);\nif (price === null && isPkr(a.price_pkr) && a.price_pkr > 0) price = a.price_pkr;\nconst base = { appointment_id: a.appointment_id || a.id || null,\n  phone: a.phone || null, local_hour: hour, now_ms: nowMs,\n  message_kind: 'proactive', deposit_charged: false };\nlet out;\nif (!a.appointment_id && !a.id && startMs === null) {\n  out = { status: 'NO_APPOINTMENT_DATA', reminder_due: null, client_message: null,\n    reason: 'schedule tick carried no appointment record - connect the dashboard appointment feed before this node at go-live' };\n} else if (optedOut) {\n  out = { status: 'REMINDER_SUPPRESSED', reminder_due: null, client_message: null,\n    reason: 'client opted out (STOP)' };\n} else {\n  const due = startMs === null ? null : reminderDue(appt, nowMs);\n  if (!due) {\n    out = { status: 'REMINDER_NOT_DUE', reminder_due: null, client_message: null,\n      reason: 'outside the T-24h / T-2h windows, already reminded, or appointment not booked/confirmed' };\n  } else if (inQuietHours(hour)) {\n    out = { status: 'REMINDER_DEFERRED_QUIET_HOURS', reminder_due: due,\n      client_message: null, reason: 'quiet hours 21:00-09:00 - deferred, not sent at night' };\n  } else {\n    out = { status: 'REMINDER_DUE', reminder_due: due, price_pkr: price,\n      price_source: price !== null ? 'salon_menu' : 'staff_quote_needed',\n      client_message: due === 'T-24h'\n        ? `Assalamualaikum ${name}, a reminder from ${salon}: your ${service} appointment is on ${whenText(startMs)}.${priceLine(price)}\\n${replyLine}`\n        : `Assalamualaikum ${name}, your ${service} appointment at ${salon} is today at ${whenText(startMs)}. Please arrive a few minutes early.${priceLine(price)}\\n${replyLine}` };\n  }\n}\nreturn [{ json: { ...base, ...out } }];"
+      },
+      "id": "e5fa3bde-44e6-4e0c-8d1f-738794febbf9",
+      "name": "Reminder Due Check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const SERVICE_INTERVAL_DAYS = { haircut: 28, colour: 42, facial: 30, beard: 14, manicure: 21, keratin: 90 };\nconst QUIET_START = 21; // 9pm local\nconst QUIET_END = 9;    // 9am local\nconst OFFER_WINDOW_MINUTES = 30;\nfunction inQuietHours(hour) { return hour >= QUIET_START || hour < QUIET_END; }\nfunction reminderDue(appt, nowMs) {\n  if (!['booked', 'confirmed'].includes(appt.status)) return null;\n  const mins = (appt.startMs - nowMs) / 60000;\n  if (mins <= 120 && mins > 0 && !appt.reminded2h) return 'T-2h';\n  if (mins <= 1440 && mins > 120 && !appt.reminded24h) return 'T-24h';\n  return null;\n}\nfunction parseReply(text) {\n  const t = String(text || '').trim().toUpperCase();\n  if (t === 'STOP') return 'stop';\n  if (['CONFIRM', 'YES', 'OK', 'AA JAUNGA', 'AA JAUNGI'].includes(t)) return 'confirm';\n  if (['CANCEL', 'NAHI', 'NAHI AA SAKTA', 'NAHI AA SAKTI'].includes(t)) return 'cancel';\n  if (['RESCHEDULE', 'TIME CHANGE', 'KAL'].includes(t)) return 'reschedule';\n  if (/(allergy|rash|burn|complaint|shikayat|bridal|dulhan|party booking)/i.test(t)) return 'handoff';\n  return 'unknown';\n}\nfunction matchWaitlist(slot, waitlist) {\n  return waitlist.filter(w =>\n    w.status === 'waiting' && !w.optedOut &&\n    w.serviceFamily === slot.serviceFamily &&\n    (!w.stylistId || w.stylistId === slot.stylistId) &&\n    slot.startMs >= w.earliestMs && slot.startMs <= w.latestMs\n  ).sort((a, b) => a.joinedMs - b.joinedMs);\n}\nfunction claimSlot(slot, clientId, nowMs) {\n  if (slot.status !== 'open') return { ok: false, reason: 'slot_' + slot.status };\n  if (nowMs > slot.offerExpiresMs) return { ok: false, reason: 'offer_expired' };\n  slot.status = 'locked';\n  slot.lockedBy = clientId;\n  return { ok: true };\n}\nfunction rebookDue(visit, nowMs) {\n  if (visit.rebooked || visit.optedOut) return false;\n  const interval = SERVICE_INTERVAL_DAYS[visit.serviceFamily];\n  if (!interval) return false;\n  const dueMs = visit.completedMs + (interval - 5) * 86400000;\n  return nowMs >= dueMs && nowMs <= visit.completedMs + (interval + 14) * 86400000;\n}\nfunction winbackDue(client, nowMs) {\n  if (client.optedOut || client.winbackTouches >= 2) return false;\n  const days = (nowMs - client.lastVisitMs) / 86400000;\n  if (client.winbackTouches === 0) return days >= 60 && days < 90;\n  return days >= 90;\n}\nfunction depositFlag(client) {\n  // Staff decide; the system only flags. Never auto-charges.\n  return client.noShowCount >= 2 ? 'deposit_recommended' : null;\n}\nfunction priceFor(menu, serviceId, stylistLevel) {\n  const row = menu.find(m => m.serviceId === serviceId && m.stylistLevel === stylistLevel);\n  return row ? row.pricePkr : null; // null => staff quote, never invent\n}\nfunction canMessage(client, hour) {\n  return !client.optedOut && !inQuietHours(hour);\n}\nconst fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nfunction localHour(b, nowMs) {\n  if (Number.isInteger(b.local_hour) && b.local_hour >= 0 && b.local_hour <= 23) return b.local_hour;\n  try {\n    return Number(new Intl.DateTimeFormat('en-GB',\n      { timeZone: 'Asia/Karachi', hour: 'numeric', hour12: false })\n      .format(new Date(nowMs))) % 24;\n  } catch (e) { return new Date(nowMs).getHours(); }\n}\nfunction whenText(startMs) {\n  try {\n    return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi',\n      weekday: 'short', day: 'numeric', month: 'short',\n      hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(startMs));\n  } catch (e) { return new Date(startMs).toISOString(); }\n}\nfunction normMenu(raw) {\n  if (!Array.isArray(raw)) return [];\n  return raw.map(m => ({\n    serviceId: m.serviceId || m.service_id || null,\n    stylistLevel: m.stylistLevel || m.stylist_level || null,\n    pricePkr: (m.pricePkr !== undefined ? m.pricePkr : m.price_pkr),\n  })).filter(m => m.serviceId && m.stylistLevel && isPkr(m.pricePkr) && m.pricePkr > 0);\n}\nfunction menuPrice(menu, serviceId, stylistLevel) {\n  if (!serviceId || !stylistLevel) return null;\n  const p = priceFor(menu, serviceId, stylistLevel);\n  return (isPkr(p) && p > 0) ? p : null;\n}\nconst priceLine = p => (p !== null && p !== undefined)\n  ? ' Price from the salon menu: ' + fmt(p) + '.'\n  : ' Staff will confirm the price with you.';\nconst replyLine = 'Reply CONFIRM to confirm, CANCEL if you cannot come, ' +\n  'RESCHEDULE for a new time, or STOP to opt out.';\n// WhatsApp send placeholder. Shapes and queues the outbound payload only:\n// no credentials are held here and no external call is made. At go-live,\n// replace this node with the WhatsApp Business API send using the salon\n// number and approved templates. Proactive messages are re-checked\n// against STOP and quiet hours here as a second guard; a STOP\n// acknowledgement and direct replies to an inbound message still go out.\nconst j = $input.first().json;\nconst text = j.client_message || null;\nconst kind = j.message_kind || 'proactive';\nconst hour = Number.isInteger(j.local_hour) ? j.local_hour : localHour(j, Date.now());\nlet send_status, reason = null;\nif (!text) { send_status = 'not_sent'; reason = j.reason || j.defer_reason || 'no message to send'; }\nelse if (j.opted_out === true && kind !== 'stop_ack') {\n  send_status = 'not_sent'; reason = 'client opted out (STOP)';\n} else if (kind === 'proactive' && inQuietHours(hour)) {\n  send_status = 'not_sent'; reason = 'quiet hours 21:00-09:00';\n} else { send_status = 'queued_for_whatsapp_api'; }\nreturn [{ json: { ...j, whatsapp: {\n  channel: 'whatsapp', to: j.phone || null, text,\n  message_kind: kind, send_status, reason,\n  credentials_included: false,\n  requires_at_go_live: 'salon WhatsApp Business API number and approved Meta templates',\n} } }];"
+      },
+      "id": "ace2b72f-3ca0-4ddc-9bb9-4bfe89cd2509",
+      "name": "WhatsApp Send Reminder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "salon-client-reply",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "ed1983ea-7c03-4dab-b5ec-9b23ca66ff9b",
+      "name": "Client Reply Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        660
+      ],
+      "webhookId": "salon-client-reply"
+    },
+    {
+      "parameters": {
+        "jsCode": "const SERVICE_INTERVAL_DAYS = { haircut: 28, colour: 42, facial: 30, beard: 14, manicure: 21, keratin: 90 };\nconst QUIET_START = 21; // 9pm local\nconst QUIET_END = 9;    // 9am local\nconst OFFER_WINDOW_MINUTES = 30;\nfunction inQuietHours(hour) { return hour >= QUIET_START || hour < QUIET_END; }\nfunction reminderDue(appt, nowMs) {\n  if (!['booked', 'confirmed'].includes(appt.status)) return null;\n  const mins = (appt.startMs - nowMs) / 60000;\n  if (mins <= 120 && mins > 0 && !appt.reminded2h) return 'T-2h';\n  if (mins <= 1440 && mins > 120 && !appt.reminded24h) return 'T-24h';\n  return null;\n}\nfunction parseReply(text) {\n  const t = String(text || '').trim().toUpperCase();\n  if (t === 'STOP') return 'stop';\n  if (['CONFIRM', 'YES', 'OK', 'AA JAUNGA', 'AA JAUNGI'].includes(t)) return 'confirm';\n  if (['CANCEL', 'NAHI', 'NAHI AA SAKTA', 'NAHI AA SAKTI'].includes(t)) return 'cancel';\n  if (['RESCHEDULE', 'TIME CHANGE', 'KAL'].includes(t)) return 'reschedule';\n  if (/(allergy|rash|burn|complaint|shikayat|bridal|dulhan|party booking)/i.test(t)) return 'handoff';\n  return 'unknown';\n}\nfunction matchWaitlist(slot, waitlist) {\n  return waitlist.filter(w =>\n    w.status === 'waiting' && !w.optedOut &&\n    w.serviceFamily === slot.serviceFamily &&\n    (!w.stylistId || w.stylistId === slot.stylistId) &&\n    slot.startMs >= w.earliestMs && slot.startMs <= w.latestMs\n  ).sort((a, b) => a.joinedMs - b.joinedMs);\n}\nfunction claimSlot(slot, clientId, nowMs) {\n  if (slot.status !== 'open') return { ok: false, reason: 'slot_' + slot.status };\n  if (nowMs > slot.offerExpiresMs) return { ok: false, reason: 'offer_expired' };\n  slot.status = 'locked';\n  slot.lockedBy = clientId;\n  return { ok: true };\n}\nfunction rebookDue(visit, nowMs) {\n  if (visit.rebooked || visit.optedOut) return false;\n  const interval = SERVICE_INTERVAL_DAYS[visit.serviceFamily];\n  if (!interval) return false;\n  const dueMs = visit.completedMs + (interval - 5) * 86400000;\n  return nowMs >= dueMs && nowMs <= visit.completedMs + (interval + 14) * 86400000;\n}\nfunction winbackDue(client, nowMs) {\n  if (client.optedOut || client.winbackTouches >= 2) return false;\n  const days = (nowMs - client.lastVisitMs) / 86400000;\n  if (client.winbackTouches === 0) return days >= 60 && days < 90;\n  return days >= 90;\n}\nfunction depositFlag(client) {\n  // Staff decide; the system only flags. Never auto-charges.\n  return client.noShowCount >= 2 ? 'deposit_recommended' : null;\n}\nfunction priceFor(menu, serviceId, stylistLevel) {\n  const row = menu.find(m => m.serviceId === serviceId && m.stylistLevel === stylistLevel);\n  return row ? row.pricePkr : null; // null => staff quote, never invent\n}\nfunction canMessage(client, hour) {\n  return !client.optedOut && !inQuietHours(hour);\n}\nconst fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nfunction localHour(b, nowMs) {\n  if (Number.isInteger(b.local_hour) && b.local_hour >= 0 && b.local_hour <= 23) return b.local_hour;\n  try {\n    return Number(new Intl.DateTimeFormat('en-GB',\n      { timeZone: 'Asia/Karachi', hour: 'numeric', hour12: false })\n      .format(new Date(nowMs))) % 24;\n  } catch (e) { return new Date(nowMs).getHours(); }\n}\nfunction whenText(startMs) {\n  try {\n    return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi',\n      weekday: 'short', day: 'numeric', month: 'short',\n      hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(startMs));\n  } catch (e) { return new Date(startMs).toISOString(); }\n}\nfunction normMenu(raw) {\n  if (!Array.isArray(raw)) return [];\n  return raw.map(m => ({\n    serviceId: m.serviceId || m.service_id || null,\n    stylistLevel: m.stylistLevel || m.stylist_level || null,\n    pricePkr: (m.pricePkr !== undefined ? m.pricePkr : m.price_pkr),\n  })).filter(m => m.serviceId && m.stylistLevel && isPkr(m.pricePkr) && m.pricePkr > 0);\n}\nfunction menuPrice(menu, serviceId, stylistLevel) {\n  if (!serviceId || !stylistLevel) return null;\n  const p = priceFor(menu, serviceId, stylistLevel);\n  return (isPkr(p) && p > 0) ? p : null;\n}\nconst priceLine = p => (p !== null && p !== undefined)\n  ? ' Price from the salon menu: ' + fmt(p) + '.'\n  : ' Staff will confirm the price with you.';\nconst replyLine = 'Reply CONFIRM to confirm, CANCEL if you cannot come, ' +\n  'RESCHEDULE for a new time, or STOP to opt out.';\n// 4) Client reply routing, same parser as engine.js incl. Roman Urdu:\n// CONFIRM / YES / OK / AA JAUNGA / AA JAUNGI, CANCEL / NAHI ...,\n// RESCHEDULE / TIME CHANGE / KAL, allergy / complaint / bridal / party\n// booking to staff, STOP opts out, anything else clarified.\nconst b = $input.first().json.body || $input.first().json;\nconst a = b.appointment || {};\nconst nowMs = Number.isFinite(b.now_ms) ? b.now_ms : Date.now();\nconst reply = String(b.reply || b.message || b.text || '').trim();\nconst route = parseReply(reply);\nconst name = firstName(a.client_first_name || a.client_name || a.name) || 'there';\nconst salon = String(a.salon_name || b.salon_name || 'the salon').trim() || 'the salon';\nconst startMs = Number.isFinite(a.start_ms) ? a.start_ms\n  : (Number.isFinite(a.startMs) ? a.startMs : null);\nconst base = { appointment_id: a.appointment_id || a.id || null,\n  phone: a.phone || b.phone || b.from || null, reply, route,\n  local_hour: localHour(b, nowMs), now_ms: nowMs,\n  deposit_charged: false, appointment: a,\n  waitlist: Array.isArray(b.waitlist) ? b.waitlist : [] };\nlet out;\nif (route === 'stop') {\n  out = { status: 'OPTED_OUT', opted_out: true, message_kind: 'stop_ack',\n    client_message: 'You have been unsubscribed from salon messages. Reply START anytime to opt back in, or contact the salon directly.' };\n} else if (route === 'confirm') {\n  out = { status: 'CONFIRMED', message_kind: 'direct_reply',\n    client_message: `Shukriya ${name}, your appointment${startMs ? ' on ' + whenText(startMs) : ''} is confirmed. See you at ${salon}. Need a new time? Reply RESCHEDULE.` };\n} else if (route === 'cancel') {\n  const offerExpiresMs = nowMs + OFFER_WINDOW_MINUTES * 60000;\n  out = { status: 'CANCELLED', message_kind: 'direct_reply',\n    slot: { appointment_id: base.appointment_id,\n      serviceFamily: a.service_family || a.serviceFamily || null,\n      stylistId: a.stylist_id || a.stylistId || null,\n      startMs, status: 'open', offerExpiresMs },\n    slot_status: 'open', offer_expires_ms: offerExpiresMs,\n    client_message: `No problem ${name}, your appointment${startMs ? ' on ' + whenText(startMs) : ''} is cancelled. Reply RESCHEDULE anytime to book a new time.` };\n} else if (route === 'reschedule') {\n  out = { status: 'RESCHEDULE_REQUESTED', message_kind: 'direct_reply',\n    client_message: `Sure ${name}, your reschedule request is noted. Staff at ${salon} will confirm a new time with you shortly.` };\n} else if (route === 'handoff') {\n  out = { status: 'HANDOFF', message_kind: 'direct_reply', urgent: true,\n    client_message: `Assalamualaikum ${name}, this has been passed to the staff at ${salon} personally and they will contact you directly. No automated answer was given.` };\n} else {\n  out = { status: 'CLARIFY', message_kind: 'direct_reply',\n    client_message: 'Just so we record this correctly: ' + replyLine };\n}\nreturn [{ json: { ...base, ...out } }];"
+      },
+      "id": "1af9a844-c737-4530-a566-2017dc873ab3",
+      "name": "Parse Client Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        660
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const SERVICE_INTERVAL_DAYS = { haircut: 28, colour: 42, facial: 30, beard: 14, manicure: 21, keratin: 90 };\nconst QUIET_START = 21; // 9pm local\nconst QUIET_END = 9;    // 9am local\nconst OFFER_WINDOW_MINUTES = 30;\nfunction inQuietHours(hour) { return hour >= QUIET_START || hour < QUIET_END; }\nfunction reminderDue(appt, nowMs) {\n  if (!['booked', 'confirmed'].includes(appt.status)) return null;\n  const mins = (appt.startMs - nowMs) / 60000;\n  if (mins <= 120 && mins > 0 && !appt.reminded2h) return 'T-2h';\n  if (mins <= 1440 && mins > 120 && !appt.reminded24h) return 'T-24h';\n  return null;\n}\nfunction parseReply(text) {\n  const t = String(text || '').trim().toUpperCase();\n  if (t === 'STOP') return 'stop';\n  if (['CONFIRM', 'YES', 'OK', 'AA JAUNGA', 'AA JAUNGI'].includes(t)) return 'confirm';\n  if (['CANCEL', 'NAHI', 'NAHI AA SAKTA', 'NAHI AA SAKTI'].includes(t)) return 'cancel';\n  if (['RESCHEDULE', 'TIME CHANGE', 'KAL'].includes(t)) return 'reschedule';\n  if (/(allergy|rash|burn|complaint|shikayat|bridal|dulhan|party booking)/i.test(t)) return 'handoff';\n  return 'unknown';\n}\nfunction matchWaitlist(slot, waitlist) {\n  return waitlist.filter(w =>\n    w.status === 'waiting' && !w.optedOut &&\n    w.serviceFamily === slot.serviceFamily &&\n    (!w.stylistId || w.stylistId === slot.stylistId) &&\n    slot.startMs >= w.earliestMs && slot.startMs <= w.latestMs\n  ).sort((a, b) => a.joinedMs - b.joinedMs);\n}\nfunction claimSlot(slot, clientId, nowMs) {\n  if (slot.status !== 'open') return { ok: false, reason: 'slot_' + slot.status };\n  if (nowMs > slot.offerExpiresMs) return { ok: false, reason: 'offer_expired' };\n  slot.status = 'locked';\n  slot.lockedBy = clientId;\n  return { ok: true };\n}\nfunction rebookDue(visit, nowMs) {\n  if (visit.rebooked || visit.optedOut) return false;\n  const interval = SERVICE_INTERVAL_DAYS[visit.serviceFamily];\n  if (!interval) return false;\n  const dueMs = visit.completedMs + (interval - 5) * 86400000;\n  return nowMs >= dueMs && nowMs <= visit.completedMs + (interval + 14) * 86400000;\n}\nfunction winbackDue(client, nowMs) {\n  if (client.optedOut || client.winbackTouches >= 2) return false;\n  const days = (nowMs - client.lastVisitMs) / 86400000;\n  if (client.winbackTouches === 0) return days >= 60 && days < 90;\n  return days >= 90;\n}\nfunction depositFlag(client) {\n  // Staff decide; the system only flags. Never auto-charges.\n  return client.noShowCount >= 2 ? 'deposit_recommended' : null;\n}\nfunction priceFor(menu, serviceId, stylistLevel) {\n  const row = menu.find(m => m.serviceId === serviceId && m.stylistLevel === stylistLevel);\n  return row ? row.pricePkr : null; // null => staff quote, never invent\n}\nfunction canMessage(client, hour) {\n  return !client.optedOut && !inQuietHours(hour);\n}\nconst fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nfunction localHour(b, nowMs) {\n  if (Number.isInteger(b.local_hour) && b.local_hour >= 0 && b.local_hour <= 23) return b.local_hour;\n  try {\n    return Number(new Intl.DateTimeFormat('en-GB',\n      { timeZone: 'Asia/Karachi', hour: 'numeric', hour12: false })\n      .format(new Date(nowMs))) % 24;\n  } catch (e) { return new Date(nowMs).getHours(); }\n}\nfunction whenText(startMs) {\n  try {\n    return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi',\n      weekday: 'short', day: 'numeric', month: 'short',\n      hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(startMs));\n  } catch (e) { return new Date(startMs).toISOString(); }\n}\nfunction normMenu(raw) {\n  if (!Array.isArray(raw)) return [];\n  return raw.map(m => ({\n    serviceId: m.serviceId || m.service_id || null,\n    stylistLevel: m.stylistLevel || m.stylist_level || null,\n    pricePkr: (m.pricePkr !== undefined ? m.pricePkr : m.price_pkr),\n  })).filter(m => m.serviceId && m.stylistLevel && isPkr(m.pricePkr) && m.pricePkr > 0);\n}\nfunction menuPrice(menu, serviceId, stylistLevel) {\n  if (!serviceId || !stylistLevel) return null;\n  const p = priceFor(menu, serviceId, stylistLevel);\n  return (isPkr(p) && p > 0) ? p : null;\n}\nconst priceLine = p => (p !== null && p !== undefined)\n  ? ' Price from the salon menu: ' + fmt(p) + '.'\n  : ' Staff will confirm the price with you.';\nconst replyLine = 'Reply CONFIRM to confirm, CANCEL if you cannot come, ' +\n  'RESCHEDULE for a new time, or STOP to opt out.';\n// 5) Freed-slot waitlist offer. Only on a cancellation: matching waiting\n// clients (same service family, stylist match or any stylist, slot inside\n// their window, not opted out) are offered the slot in join order. The\n// offer window is 30 minutes; first claim locks the chair. Offers are\n// proactive messages, so quiet hours defer them.\nconst j = $input.first().json;\nif (j.route !== 'cancel' || !j.slot) {\n  return [{ json: { ...j, offers: [], waitlist_offered: false } }];\n}\nconst waitlist = (j.waitlist || []).map(w => ({\n  clientId: w.clientId || w.client_id || w.waitlist_id || null,\n  client_name: w.client_name || w.name || null,\n  phone: w.phone || null,\n  status: w.status || 'waiting',\n  optedOut: w.optedOut === true || w.opted_out === true,\n  serviceFamily: w.serviceFamily || w.service_family || null,\n  stylistId: w.stylistId || w.stylist_id || null,\n  earliestMs: Number.isFinite(w.earliestMs) ? w.earliestMs : w.earliest_ms,\n  latestMs: Number.isFinite(w.latestMs) ? w.latestMs : w.latest_ms,\n  joinedMs: Number.isFinite(w.joinedMs) ? w.joinedMs : (w.joined_ms || 0),\n}));\nconst matched = matchWaitlist(j.slot, waitlist);\nconst quiet = inQuietHours(j.local_hour);\nconst offers = matched.map(w => ({\n  waitlist_id: w.clientId, client_name: w.client_name, phone: w.phone,\n  offer_expires_ms: j.slot.offerExpiresMs,\n  message_kind: 'proactive',\n  whatsapp_status: quiet ? 'deferred_quiet_hours' : 'queued_for_whatsapp_api',\n  client_message: quiet ? null\n    : `Assalamualaikum ${firstName(w.client_name) || 'there'}, a ${String(j.slot.serviceFamily || 'appointment').replace(/_/g, ' ')} slot has just opened on ${whenText(j.slot.startMs)}. Reply YES within ${OFFER_WINDOW_MINUTES} minutes to book it - first reply locks the chair. Reply STOP to opt out.`,\n}));\nconst staff_tasks = [...(j.staff_tasks || [])];\nif (!matched.length) staff_tasks.push({ type: 'fill_open_slot', priority: 'normal',\n  ref_id: j.appointment_id, phone: j.phone,\n  title: 'Slot freed by cancellation, no matching waitlist client - staff to fill or close the chair' });\nreturn [{ json: { ...j, offers, staff_tasks,\n  waitlist_offered: matched.length > 0,\n  offered_client_ids: matched.map(w => w.clientId),\n  status: matched.length ? 'SLOT_OFFERED_TO_WAITLIST' : j.status,\n  staff_alert: matched.length\n    ? `[WAITLIST OFFER] ${j.appointment_id} slot offered to ${matched.length} matching client(s) in join order${quiet ? ' (deferred: quiet hours)' : ''}. Offer window ${OFFER_WINDOW_MINUTES} minutes.`\n    : `[OPEN SLOT] ${j.appointment_id} freed, no matching waitlist client.` } }];"
+      },
+      "id": "102ef81e-5046-4961-8365-2c3e5607af60",
+      "name": "Offer Freed Slot to Waitlist",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        660
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const SERVICE_INTERVAL_DAYS = { haircut: 28, colour: 42, facial: 30, beard: 14, manicure: 21, keratin: 90 };\nconst QUIET_START = 21; // 9pm local\nconst QUIET_END = 9;    // 9am local\nconst OFFER_WINDOW_MINUTES = 30;\nfunction inQuietHours(hour) { return hour >= QUIET_START || hour < QUIET_END; }\nfunction reminderDue(appt, nowMs) {\n  if (!['booked', 'confirmed'].includes(appt.status)) return null;\n  const mins = (appt.startMs - nowMs) / 60000;\n  if (mins <= 120 && mins > 0 && !appt.reminded2h) return 'T-2h';\n  if (mins <= 1440 && mins > 120 && !appt.reminded24h) return 'T-24h';\n  return null;\n}\nfunction parseReply(text) {\n  const t = String(text || '').trim().toUpperCase();\n  if (t === 'STOP') return 'stop';\n  if (['CONFIRM', 'YES', 'OK', 'AA JAUNGA', 'AA JAUNGI'].includes(t)) return 'confirm';\n  if (['CANCEL', 'NAHI', 'NAHI AA SAKTA', 'NAHI AA SAKTI'].includes(t)) return 'cancel';\n  if (['RESCHEDULE', 'TIME CHANGE', 'KAL'].includes(t)) return 'reschedule';\n  if (/(allergy|rash|burn|complaint|shikayat|bridal|dulhan|party booking)/i.test(t)) return 'handoff';\n  return 'unknown';\n}\nfunction matchWaitlist(slot, waitlist) {\n  return waitlist.filter(w =>\n    w.status === 'waiting' && !w.optedOut &&\n    w.serviceFamily === slot.serviceFamily &&\n    (!w.stylistId || w.stylistId === slot.stylistId) &&\n    slot.startMs >= w.earliestMs && slot.startMs <= w.latestMs\n  ).sort((a, b) => a.joinedMs - b.joinedMs);\n}\nfunction claimSlot(slot, clientId, nowMs) {\n  if (slot.status !== 'open') return { ok: false, reason: 'slot_' + slot.status };\n  if (nowMs > slot.offerExpiresMs) return { ok: false, reason: 'offer_expired' };\n  slot.status = 'locked';\n  slot.lockedBy = clientId;\n  return { ok: true };\n}\nfunction rebookDue(visit, nowMs) {\n  if (visit.rebooked || visit.optedOut) return false;\n  const interval = SERVICE_INTERVAL_DAYS[visit.serviceFamily];\n  if (!interval) return false;\n  const dueMs = visit.completedMs + (interval - 5) * 86400000;\n  return nowMs >= dueMs && nowMs <= visit.completedMs + (interval + 14) * 86400000;\n}\nfunction winbackDue(client, nowMs) {\n  if (client.optedOut || client.winbackTouches >= 2) return false;\n  const days = (nowMs - client.lastVisitMs) / 86400000;\n  if (client.winbackTouches === 0) return days >= 60 && days < 90;\n  return days >= 90;\n}\nfunction depositFlag(client) {\n  // Staff decide; the system only flags. Never auto-charges.\n  return client.noShowCount >= 2 ? 'deposit_recommended' : null;\n}\nfunction priceFor(menu, serviceId, stylistLevel) {\n  const row = menu.find(m => m.serviceId === serviceId && m.stylistLevel === stylistLevel);\n  return row ? row.pricePkr : null; // null => staff quote, never invent\n}\nfunction canMessage(client, hour) {\n  return !client.optedOut && !inQuietHours(hour);\n}\nconst fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nfunction localHour(b, nowMs) {\n  if (Number.isInteger(b.local_hour) && b.local_hour >= 0 && b.local_hour <= 23) return b.local_hour;\n  try {\n    return Number(new Intl.DateTimeFormat('en-GB',\n      { timeZone: 'Asia/Karachi', hour: 'numeric', hour12: false })\n      .format(new Date(nowMs))) % 24;\n  } catch (e) { return new Date(nowMs).getHours(); }\n}\nfunction whenText(startMs) {\n  try {\n    return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi',\n      weekday: 'short', day: 'numeric', month: 'short',\n      hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(startMs));\n  } catch (e) { return new Date(startMs).toISOString(); }\n}\nfunction normMenu(raw) {\n  if (!Array.isArray(raw)) return [];\n  return raw.map(m => ({\n    serviceId: m.serviceId || m.service_id || null,\n    stylistLevel: m.stylistLevel || m.stylist_level || null,\n    pricePkr: (m.pricePkr !== undefined ? m.pricePkr : m.price_pkr),\n  })).filter(m => m.serviceId && m.stylistLevel && isPkr(m.pricePkr) && m.pricePkr > 0);\n}\nfunction menuPrice(menu, serviceId, stylistLevel) {\n  if (!serviceId || !stylistLevel) return null;\n  const p = priceFor(menu, serviceId, stylistLevel);\n  return (isPkr(p) && p > 0) ? p : null;\n}\nconst priceLine = p => (p !== null && p !== undefined)\n  ? ' Price from the salon menu: ' + fmt(p) + '.'\n  : ' Staff will confirm the price with you.';\nconst replyLine = 'Reply CONFIRM to confirm, CANCEL if you cannot come, ' +\n  'RESCHEDULE for a new time, or STOP to opt out.';\n// 6) Staff task handoff. Complaint / allergy / bridal / party requests\n// are urgent; reschedule and unclear replies raise normal tasks. Tasks\n// are deduplicated by type so the reply pipeline never double-raises.\nconst j = $input.first().json;\nconst staff_tasks = [...(j.staff_tasks || [])];\nconst add = (type, priority, title) => {\n  if (!staff_tasks.some(t => t.type === type)) {\n    staff_tasks.push({ type, priority, ref_id: j.appointment_id, phone: j.phone, title });\n  }\n};\nlet staff_handoff = false;\nif (j.route === 'handoff') {\n  staff_handoff = true;\n  add('staff_handoff', 'urgent',\n    'Complaint / allergy / bridal / party request - staff handle personally: \"' +\n    String(j.reply || '').slice(0, 200) + '\"');\n} else if (j.route === 'reschedule') {\n  staff_handoff = true;\n  add('reschedule', 'normal', 'Client wants a new time - staff confirm the new slot');\n} else if (j.route === 'unknown') {\n  staff_handoff = true;\n  add('clarify', 'normal',\n    'Unclear client reply - staff read and respond: \"' + String(j.reply || '').slice(0, 200) + '\"');\n}\nreturn [{ json: { ...j, staff_tasks, staff_handoff,\n  staff_alert: j.staff_alert || (staff_handoff\n    ? `[STAFF TASK] ${j.appointment_id || ''} ${j.status}: ${staff_tasks.map(t => t.title).join(' | ')}`\n    : null) } }];"
+      },
+      "id": "214c43a0-4ee7-42f0-98f6-d0124f15a0f5",
+      "name": "Staff Task Handoff",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        660
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const SERVICE_INTERVAL_DAYS = { haircut: 28, colour: 42, facial: 30, beard: 14, manicure: 21, keratin: 90 };\nconst QUIET_START = 21; // 9pm local\nconst QUIET_END = 9;    // 9am local\nconst OFFER_WINDOW_MINUTES = 30;\nfunction inQuietHours(hour) { return hour >= QUIET_START || hour < QUIET_END; }\nfunction reminderDue(appt, nowMs) {\n  if (!['booked', 'confirmed'].includes(appt.status)) return null;\n  const mins = (appt.startMs - nowMs) / 60000;\n  if (mins <= 120 && mins > 0 && !appt.reminded2h) return 'T-2h';\n  if (mins <= 1440 && mins > 120 && !appt.reminded24h) return 'T-24h';\n  return null;\n}\nfunction parseReply(text) {\n  const t = String(text || '').trim().toUpperCase();\n  if (t === 'STOP') return 'stop';\n  if (['CONFIRM', 'YES', 'OK', 'AA JAUNGA', 'AA JAUNGI'].includes(t)) return 'confirm';\n  if (['CANCEL', 'NAHI', 'NAHI AA SAKTA', 'NAHI AA SAKTI'].includes(t)) return 'cancel';\n  if (['RESCHEDULE', 'TIME CHANGE', 'KAL'].includes(t)) return 'reschedule';\n  if (/(allergy|rash|burn|complaint|shikayat|bridal|dulhan|party booking)/i.test(t)) return 'handoff';\n  return 'unknown';\n}\nfunction matchWaitlist(slot, waitlist) {\n  return waitlist.filter(w =>\n    w.status === 'waiting' && !w.optedOut &&\n    w.serviceFamily === slot.serviceFamily &&\n    (!w.stylistId || w.stylistId === slot.stylistId) &&\n    slot.startMs >= w.earliestMs && slot.startMs <= w.latestMs\n  ).sort((a, b) => a.joinedMs - b.joinedMs);\n}\nfunction claimSlot(slot, clientId, nowMs) {\n  if (slot.status !== 'open') return { ok: false, reason: 'slot_' + slot.status };\n  if (nowMs > slot.offerExpiresMs) return { ok: false, reason: 'offer_expired' };\n  slot.status = 'locked';\n  slot.lockedBy = clientId;\n  return { ok: true };\n}\nfunction rebookDue(visit, nowMs) {\n  if (visit.rebooked || visit.optedOut) return false;\n  const interval = SERVICE_INTERVAL_DAYS[visit.serviceFamily];\n  if (!interval) return false;\n  const dueMs = visit.completedMs + (interval - 5) * 86400000;\n  return nowMs >= dueMs && nowMs <= visit.completedMs + (interval + 14) * 86400000;\n}\nfunction winbackDue(client, nowMs) {\n  if (client.optedOut || client.winbackTouches >= 2) return false;\n  const days = (nowMs - client.lastVisitMs) / 86400000;\n  if (client.winbackTouches === 0) return days >= 60 && days < 90;\n  return days >= 90;\n}\nfunction depositFlag(client) {\n  // Staff decide; the system only flags. Never auto-charges.\n  return client.noShowCount >= 2 ? 'deposit_recommended' : null;\n}\nfunction priceFor(menu, serviceId, stylistLevel) {\n  const row = menu.find(m => m.serviceId === serviceId && m.stylistLevel === stylistLevel);\n  return row ? row.pricePkr : null; // null => staff quote, never invent\n}\nfunction canMessage(client, hour) {\n  return !client.optedOut && !inQuietHours(hour);\n}\nconst fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nfunction localHour(b, nowMs) {\n  if (Number.isInteger(b.local_hour) && b.local_hour >= 0 && b.local_hour <= 23) return b.local_hour;\n  try {\n    return Number(new Intl.DateTimeFormat('en-GB',\n      { timeZone: 'Asia/Karachi', hour: 'numeric', hour12: false })\n      .format(new Date(nowMs))) % 24;\n  } catch (e) { return new Date(nowMs).getHours(); }\n}\nfunction whenText(startMs) {\n  try {\n    return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi',\n      weekday: 'short', day: 'numeric', month: 'short',\n      hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(startMs));\n  } catch (e) { return new Date(startMs).toISOString(); }\n}\nfunction normMenu(raw) {\n  if (!Array.isArray(raw)) return [];\n  return raw.map(m => ({\n    serviceId: m.serviceId || m.service_id || null,\n    stylistLevel: m.stylistLevel || m.stylist_level || null,\n    pricePkr: (m.pricePkr !== undefined ? m.pricePkr : m.price_pkr),\n  })).filter(m => m.serviceId && m.stylistLevel && isPkr(m.pricePkr) && m.pricePkr > 0);\n}\nfunction menuPrice(menu, serviceId, stylistLevel) {\n  if (!serviceId || !stylistLevel) return null;\n  const p = priceFor(menu, serviceId, stylistLevel);\n  return (isPkr(p) && p > 0) ? p : null;\n}\nconst priceLine = p => (p !== null && p !== undefined)\n  ? ' Price from the salon menu: ' + fmt(p) + '.'\n  : ' Staff will confirm the price with you.';\nconst replyLine = 'Reply CONFIRM to confirm, CANCEL if you cannot come, ' +\n  'RESCHEDULE for a new time, or STOP to opt out.';\n// WhatsApp send placeholder. Shapes and queues the outbound payload only:\n// no credentials are held here and no external call is made. At go-live,\n// replace this node with the WhatsApp Business API send using the salon\n// number and approved templates. Proactive messages are re-checked\n// against STOP and quiet hours here as a second guard; a STOP\n// acknowledgement and direct replies to an inbound message still go out.\nconst j = $input.first().json;\nconst text = j.client_message || null;\nconst kind = j.message_kind || 'proactive';\nconst hour = Number.isInteger(j.local_hour) ? j.local_hour : localHour(j, Date.now());\nlet send_status, reason = null;\nif (!text) { send_status = 'not_sent'; reason = j.reason || j.defer_reason || 'no message to send'; }\nelse if (j.opted_out === true && kind !== 'stop_ack') {\n  send_status = 'not_sent'; reason = 'client opted out (STOP)';\n} else if (kind === 'proactive' && inQuietHours(hour)) {\n  send_status = 'not_sent'; reason = 'quiet hours 21:00-09:00';\n} else { send_status = 'queued_for_whatsapp_api'; }\nreturn [{ json: { ...j, whatsapp: {\n  channel: 'whatsapp', to: j.phone || null, text,\n  message_kind: kind, send_status, reason,\n  credentials_included: false,\n  requires_at_go_live: 'salon WhatsApp Business API number and approved Meta templates',\n} } }];"
+      },
+      "id": "9ea3c81a-def5-4005-9348-d261c93957f3",
+      "name": "WhatsApp Send Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        660
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "2cf75177-81d4-4c8d-bc84-78e0e7c020c6",
+      "name": "Respond Client Reply",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        660
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "salon-claim",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "563fedfd-ab60-41d8-81c3-00d76979c66d",
+      "name": "Claim Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        900
+      ],
+      "webhookId": "salon-claim"
+    },
+    {
+      "parameters": {
+        "jsCode": "const SERVICE_INTERVAL_DAYS = { haircut: 28, colour: 42, facial: 30, beard: 14, manicure: 21, keratin: 90 };\nconst QUIET_START = 21; // 9pm local\nconst QUIET_END = 9;    // 9am local\nconst OFFER_WINDOW_MINUTES = 30;\nfunction inQuietHours(hour) { return hour >= QUIET_START || hour < QUIET_END; }\nfunction reminderDue(appt, nowMs) {\n  if (!['booked', 'confirmed'].includes(appt.status)) return null;\n  const mins = (appt.startMs - nowMs) / 60000;\n  if (mins <= 120 && mins > 0 && !appt.reminded2h) return 'T-2h';\n  if (mins <= 1440 && mins > 120 && !appt.reminded24h) return 'T-24h';\n  return null;\n}\nfunction parseReply(text) {\n  const t = String(text || '').trim().toUpperCase();\n  if (t === 'STOP') return 'stop';\n  if (['CONFIRM', 'YES', 'OK', 'AA JAUNGA', 'AA JAUNGI'].includes(t)) return 'confirm';\n  if (['CANCEL', 'NAHI', 'NAHI AA SAKTA', 'NAHI AA SAKTI'].includes(t)) return 'cancel';\n  if (['RESCHEDULE', 'TIME CHANGE', 'KAL'].includes(t)) return 'reschedule';\n  if (/(allergy|rash|burn|complaint|shikayat|bridal|dulhan|party booking)/i.test(t)) return 'handoff';\n  return 'unknown';\n}\nfunction matchWaitlist(slot, waitlist) {\n  return waitlist.filter(w =>\n    w.status === 'waiting' && !w.optedOut &&\n    w.serviceFamily === slot.serviceFamily &&\n    (!w.stylistId || w.stylistId === slot.stylistId) &&\n    slot.startMs >= w.earliestMs && slot.startMs <= w.latestMs\n  ).sort((a, b) => a.joinedMs - b.joinedMs);\n}\nfunction claimSlot(slot, clientId, nowMs) {\n  if (slot.status !== 'open') return { ok: false, reason: 'slot_' + slot.status };\n  if (nowMs > slot.offerExpiresMs) return { ok: false, reason: 'offer_expired' };\n  slot.status = 'locked';\n  slot.lockedBy = clientId;\n  return { ok: true };\n}\nfunction rebookDue(visit, nowMs) {\n  if (visit.rebooked || visit.optedOut) return false;\n  const interval = SERVICE_INTERVAL_DAYS[visit.serviceFamily];\n  if (!interval) return false;\n  const dueMs = visit.completedMs + (interval - 5) * 86400000;\n  return nowMs >= dueMs && nowMs <= visit.completedMs + (interval + 14) * 86400000;\n}\nfunction winbackDue(client, nowMs) {\n  if (client.optedOut || client.winbackTouches >= 2) return false;\n  const days = (nowMs - client.lastVisitMs) / 86400000;\n  if (client.winbackTouches === 0) return days >= 60 && days < 90;\n  return days >= 90;\n}\nfunction depositFlag(client) {\n  // Staff decide; the system only flags. Never auto-charges.\n  return client.noShowCount >= 2 ? 'deposit_recommended' : null;\n}\nfunction priceFor(menu, serviceId, stylistLevel) {\n  const row = menu.find(m => m.serviceId === serviceId && m.stylistLevel === stylistLevel);\n  return row ? row.pricePkr : null; // null => staff quote, never invent\n}\nfunction canMessage(client, hour) {\n  return !client.optedOut && !inQuietHours(hour);\n}\nconst fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nfunction localHour(b, nowMs) {\n  if (Number.isInteger(b.local_hour) && b.local_hour >= 0 && b.local_hour <= 23) return b.local_hour;\n  try {\n    return Number(new Intl.DateTimeFormat('en-GB',\n      { timeZone: 'Asia/Karachi', hour: 'numeric', hour12: false })\n      .format(new Date(nowMs))) % 24;\n  } catch (e) { return new Date(nowMs).getHours(); }\n}\nfunction whenText(startMs) {\n  try {\n    return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi',\n      weekday: 'short', day: 'numeric', month: 'short',\n      hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(startMs));\n  } catch (e) { return new Date(startMs).toISOString(); }\n}\nfunction normMenu(raw) {\n  if (!Array.isArray(raw)) return [];\n  return raw.map(m => ({\n    serviceId: m.serviceId || m.service_id || null,\n    stylistLevel: m.stylistLevel || m.stylist_level || null,\n    pricePkr: (m.pricePkr !== undefined ? m.pricePkr : m.price_pkr),\n  })).filter(m => m.serviceId && m.stylistLevel && isPkr(m.pricePkr) && m.pricePkr > 0);\n}\nfunction menuPrice(menu, serviceId, stylistLevel) {\n  if (!serviceId || !stylistLevel) return null;\n  const p = priceFor(menu, serviceId, stylistLevel);\n  return (isPkr(p) && p > 0) ? p : null;\n}\nconst priceLine = p => (p !== null && p !== undefined)\n  ? ' Price from the salon menu: ' + fmt(p) + '.'\n  : ' Staff will confirm the price with you.';\nconst replyLine = 'Reply CONFIRM to confirm, CANCEL if you cannot come, ' +\n  'RESCHEDULE for a new time, or STOP to opt out.';\n// 7) Claim a freed slot. First YES inside the offer window locks the\n// chair; a locked, closed or expired slot rejects every later claim, and\n// a client who was not offered the slot cannot claim it. At go-live this\n// check-and-set runs inside the dashboard transaction so the lock is\n// atomic across simultaneous claims.\nconst b = $input.first().json.body || $input.first().json;\nconst s = b.slot || {};\nconst nowMs = Number.isFinite(b.now_ms) ? b.now_ms : Date.now();\nconst clientId = b.client_id || b.waitlist_id || b.clientId || null;\nconst slot = { appointment_id: s.appointment_id || b.appointment_id || null,\n  serviceFamily: s.serviceFamily || s.service_family || null,\n  stylistId: s.stylistId || s.stylist_id || null,\n  startMs: Number.isFinite(s.startMs) ? s.startMs : s.start_ms,\n  status: s.status || s.slot_status || 'closed',\n  offerExpiresMs: Number.isFinite(s.offerExpiresMs) ? s.offerExpiresMs\n    : (Number.isFinite(s.offer_expires_ms) ? s.offer_expires_ms : 0),\n  lockedBy: s.lockedBy || s.locked_by || null };\nconst offered = Array.isArray(b.offered_client_ids) ? b.offered_client_ids : null;\nconst name = firstName(b.client_name || b.name) || 'there';\nconst salon = String(b.salon_name || 'the salon').trim() || 'the salon';\nconst base = { appointment_id: slot.appointment_id, client_id: clientId,\n  phone: b.phone || null, local_hour: localHour(b, nowMs), now_ms: nowMs,\n  message_kind: 'direct_reply', deposit_charged: false,\n  lock_method: 'atomic check-and-set; run inside the dashboard transaction at go-live' };\nlet out;\nif (!clientId) {\n  out = { status: 'CLAIM_REJECTED', ok: false, reason: 'client_id_missing', slot,\n    client_message: null,\n    staff_tasks: [{ type: 'claim_fix', priority: 'normal', ref_id: slot.appointment_id,\n      phone: base.phone, title: 'Slot claim arrived without a client id - staff to check' }] };\n} else if (offered && !offered.includes(clientId)) {\n  out = { status: 'CLAIM_REJECTED', ok: false, reason: 'not_offered', slot,\n    client_message: `Sorry ${name}, that slot was offered to waitlist clients first. Staff at ${salon} can add you to the waitlist for the next opening.`,\n    staff_tasks: [] };\n} else {\n  const res = claimSlot(slot, clientId, nowMs);\n  if (res.ok) {\n    out = { status: 'SLOT_LOCKED', ok: true, slot, slot_status: 'locked',\n      locked_by: clientId, staff_tasks: [],\n      client_message: `Shukriya ${name}, the ${String(slot.serviceFamily || 'appointment').replace(/_/g, ' ')} slot on ${whenText(slot.startMs)} is now booked for you at ${salon}. Reply CANCEL if you cannot come, or STOP to opt out.`,\n      staff_alert: `[SLOT RECOVERED] ${slot.appointment_id || ''} locked by waitlist client ${clientId}. Other offered clients are released back to waiting.` };\n  } else {\n    out = { status: 'CLAIM_REJECTED', ok: false, reason: res.reason, slot,\n      client_message: res.reason === 'offer_expired'\n        ? `Sorry ${name}, that offer window has closed. Staff at ${salon} will let you know about the next opening.`\n        : `Sorry ${name}, that slot has just been taken. Staff at ${salon} will let you know about the next opening.`,\n      staff_tasks: res.reason === 'offer_expired'\n        ? [{ type: 're_offer_slot', priority: 'normal', ref_id: slot.appointment_id,\n            phone: base.phone,\n            title: 'Waitlist offer expired unclaimed - staff to re-offer or close the chair' }]\n        : [] };\n  }\n}\nreturn [{ json: { ...base, ...out } }];"
+      },
+      "id": "c05da993-f9df-409d-b9b7-cc28ac83539b",
+      "name": "Claim Freed Slot",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        900
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const SERVICE_INTERVAL_DAYS = { haircut: 28, colour: 42, facial: 30, beard: 14, manicure: 21, keratin: 90 };\nconst QUIET_START = 21; // 9pm local\nconst QUIET_END = 9;    // 9am local\nconst OFFER_WINDOW_MINUTES = 30;\nfunction inQuietHours(hour) { return hour >= QUIET_START || hour < QUIET_END; }\nfunction reminderDue(appt, nowMs) {\n  if (!['booked', 'confirmed'].includes(appt.status)) return null;\n  const mins = (appt.startMs - nowMs) / 60000;\n  if (mins <= 120 && mins > 0 && !appt.reminded2h) return 'T-2h';\n  if (mins <= 1440 && mins > 120 && !appt.reminded24h) return 'T-24h';\n  return null;\n}\nfunction parseReply(text) {\n  const t = String(text || '').trim().toUpperCase();\n  if (t === 'STOP') return 'stop';\n  if (['CONFIRM', 'YES', 'OK', 'AA JAUNGA', 'AA JAUNGI'].includes(t)) return 'confirm';\n  if (['CANCEL', 'NAHI', 'NAHI AA SAKTA', 'NAHI AA SAKTI'].includes(t)) return 'cancel';\n  if (['RESCHEDULE', 'TIME CHANGE', 'KAL'].includes(t)) return 'reschedule';\n  if (/(allergy|rash|burn|complaint|shikayat|bridal|dulhan|party booking)/i.test(t)) return 'handoff';\n  return 'unknown';\n}\nfunction matchWaitlist(slot, waitlist) {\n  return waitlist.filter(w =>\n    w.status === 'waiting' && !w.optedOut &&\n    w.serviceFamily === slot.serviceFamily &&\n    (!w.stylistId || w.stylistId === slot.stylistId) &&\n    slot.startMs >= w.earliestMs && slot.startMs <= w.latestMs\n  ).sort((a, b) => a.joinedMs - b.joinedMs);\n}\nfunction claimSlot(slot, clientId, nowMs) {\n  if (slot.status !== 'open') return { ok: false, reason: 'slot_' + slot.status };\n  if (nowMs > slot.offerExpiresMs) return { ok: false, reason: 'offer_expired' };\n  slot.status = 'locked';\n  slot.lockedBy = clientId;\n  return { ok: true };\n}\nfunction rebookDue(visit, nowMs) {\n  if (visit.rebooked || visit.optedOut) return false;\n  const interval = SERVICE_INTERVAL_DAYS[visit.serviceFamily];\n  if (!interval) return false;\n  const dueMs = visit.completedMs + (interval - 5) * 86400000;\n  return nowMs >= dueMs && nowMs <= visit.completedMs + (interval + 14) * 86400000;\n}\nfunction winbackDue(client, nowMs) {\n  if (client.optedOut || client.winbackTouches >= 2) return false;\n  const days = (nowMs - client.lastVisitMs) / 86400000;\n  if (client.winbackTouches === 0) return days >= 60 && days < 90;\n  return days >= 90;\n}\nfunction depositFlag(client) {\n  // Staff decide; the system only flags. Never auto-charges.\n  return client.noShowCount >= 2 ? 'deposit_recommended' : null;\n}\nfunction priceFor(menu, serviceId, stylistLevel) {\n  const row = menu.find(m => m.serviceId === serviceId && m.stylistLevel === stylistLevel);\n  return row ? row.pricePkr : null; // null => staff quote, never invent\n}\nfunction canMessage(client, hour) {\n  return !client.optedOut && !inQuietHours(hour);\n}\nconst fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nfunction localHour(b, nowMs) {\n  if (Number.isInteger(b.local_hour) && b.local_hour >= 0 && b.local_hour <= 23) return b.local_hour;\n  try {\n    return Number(new Intl.DateTimeFormat('en-GB',\n      { timeZone: 'Asia/Karachi', hour: 'numeric', hour12: false })\n      .format(new Date(nowMs))) % 24;\n  } catch (e) { return new Date(nowMs).getHours(); }\n}\nfunction whenText(startMs) {\n  try {\n    return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi',\n      weekday: 'short', day: 'numeric', month: 'short',\n      hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(startMs));\n  } catch (e) { return new Date(startMs).toISOString(); }\n}\nfunction normMenu(raw) {\n  if (!Array.isArray(raw)) return [];\n  return raw.map(m => ({\n    serviceId: m.serviceId || m.service_id || null,\n    stylistLevel: m.stylistLevel || m.stylist_level || null,\n    pricePkr: (m.pricePkr !== undefined ? m.pricePkr : m.price_pkr),\n  })).filter(m => m.serviceId && m.stylistLevel && isPkr(m.pricePkr) && m.pricePkr > 0);\n}\nfunction menuPrice(menu, serviceId, stylistLevel) {\n  if (!serviceId || !stylistLevel) return null;\n  const p = priceFor(menu, serviceId, stylistLevel);\n  return (isPkr(p) && p > 0) ? p : null;\n}\nconst priceLine = p => (p !== null && p !== undefined)\n  ? ' Price from the salon menu: ' + fmt(p) + '.'\n  : ' Staff will confirm the price with you.';\nconst replyLine = 'Reply CONFIRM to confirm, CANCEL if you cannot come, ' +\n  'RESCHEDULE for a new time, or STOP to opt out.';\n// WhatsApp send placeholder. Shapes and queues the outbound payload only:\n// no credentials are held here and no external call is made. At go-live,\n// replace this node with the WhatsApp Business API send using the salon\n// number and approved templates. Proactive messages are re-checked\n// against STOP and quiet hours here as a second guard; a STOP\n// acknowledgement and direct replies to an inbound message still go out.\nconst j = $input.first().json;\nconst text = j.client_message || null;\nconst kind = j.message_kind || 'proactive';\nconst hour = Number.isInteger(j.local_hour) ? j.local_hour : localHour(j, Date.now());\nlet send_status, reason = null;\nif (!text) { send_status = 'not_sent'; reason = j.reason || j.defer_reason || 'no message to send'; }\nelse if (j.opted_out === true && kind !== 'stop_ack') {\n  send_status = 'not_sent'; reason = 'client opted out (STOP)';\n} else if (kind === 'proactive' && inQuietHours(hour)) {\n  send_status = 'not_sent'; reason = 'quiet hours 21:00-09:00';\n} else { send_status = 'queued_for_whatsapp_api'; }\nreturn [{ json: { ...j, whatsapp: {\n  channel: 'whatsapp', to: j.phone || null, text,\n  message_kind: kind, send_status, reason,\n  credentials_included: false,\n  requires_at_go_live: 'salon WhatsApp Business API number and approved Meta templates',\n} } }];"
+      },
+      "id": "de89a9fd-e6b5-418c-b346-cf0f28963843",
+      "name": "WhatsApp Send Claim",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        900
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "f87d6125-7b07-4d0d-af99-842e71e7d2d7",
+      "name": "Respond Claim",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        660,
+        900
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 10 * * *"
+            }
+          ]
+        }
+      },
+      "id": "72694e69-24dd-4bed-8074-30939cd4d197",
+      "name": "Rebook Winback Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        1140
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "salon-rebook-winback",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "11428e32-b7f6-4787-bf86-9887322947c5",
+      "name": "Rebook Winback Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        1260
+      ],
+      "webhookId": "salon-rebook-winback"
+    },
+    {
+      "parameters": {
+        "jsCode": "const SERVICE_INTERVAL_DAYS = { haircut: 28, colour: 42, facial: 30, beard: 14, manicure: 21, keratin: 90 };\nconst QUIET_START = 21; // 9pm local\nconst QUIET_END = 9;    // 9am local\nconst OFFER_WINDOW_MINUTES = 30;\nfunction inQuietHours(hour) { return hour >= QUIET_START || hour < QUIET_END; }\nfunction reminderDue(appt, nowMs) {\n  if (!['booked', 'confirmed'].includes(appt.status)) return null;\n  const mins = (appt.startMs - nowMs) / 60000;\n  if (mins <= 120 && mins > 0 && !appt.reminded2h) return 'T-2h';\n  if (mins <= 1440 && mins > 120 && !appt.reminded24h) return 'T-24h';\n  return null;\n}\nfunction parseReply(text) {\n  const t = String(text || '').trim().toUpperCase();\n  if (t === 'STOP') return 'stop';\n  if (['CONFIRM', 'YES', 'OK', 'AA JAUNGA', 'AA JAUNGI'].includes(t)) return 'confirm';\n  if (['CANCEL', 'NAHI', 'NAHI AA SAKTA', 'NAHI AA SAKTI'].includes(t)) return 'cancel';\n  if (['RESCHEDULE', 'TIME CHANGE', 'KAL'].includes(t)) return 'reschedule';\n  if (/(allergy|rash|burn|complaint|shikayat|bridal|dulhan|party booking)/i.test(t)) return 'handoff';\n  return 'unknown';\n}\nfunction matchWaitlist(slot, waitlist) {\n  return waitlist.filter(w =>\n    w.status === 'waiting' && !w.optedOut &&\n    w.serviceFamily === slot.serviceFamily &&\n    (!w.stylistId || w.stylistId === slot.stylistId) &&\n    slot.startMs >= w.earliestMs && slot.startMs <= w.latestMs\n  ).sort((a, b) => a.joinedMs - b.joinedMs);\n}\nfunction claimSlot(slot, clientId, nowMs) {\n  if (slot.status !== 'open') return { ok: false, reason: 'slot_' + slot.status };\n  if (nowMs > slot.offerExpiresMs) return { ok: false, reason: 'offer_expired' };\n  slot.status = 'locked';\n  slot.lockedBy = clientId;\n  return { ok: true };\n}\nfunction rebookDue(visit, nowMs) {\n  if (visit.rebooked || visit.optedOut) return false;\n  const interval = SERVICE_INTERVAL_DAYS[visit.serviceFamily];\n  if (!interval) return false;\n  const dueMs = visit.completedMs + (interval - 5) * 86400000;\n  return nowMs >= dueMs && nowMs <= visit.completedMs + (interval + 14) * 86400000;\n}\nfunction winbackDue(client, nowMs) {\n  if (client.optedOut || client.winbackTouches >= 2) return false;\n  const days = (nowMs - client.lastVisitMs) / 86400000;\n  if (client.winbackTouches === 0) return days >= 60 && days < 90;\n  return days >= 90;\n}\nfunction depositFlag(client) {\n  // Staff decide; the system only flags. Never auto-charges.\n  return client.noShowCount >= 2 ? 'deposit_recommended' : null;\n}\nfunction priceFor(menu, serviceId, stylistLevel) {\n  const row = menu.find(m => m.serviceId === serviceId && m.stylistLevel === stylistLevel);\n  return row ? row.pricePkr : null; // null => staff quote, never invent\n}\nfunction canMessage(client, hour) {\n  return !client.optedOut && !inQuietHours(hour);\n}\nconst fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nfunction localHour(b, nowMs) {\n  if (Number.isInteger(b.local_hour) && b.local_hour >= 0 && b.local_hour <= 23) return b.local_hour;\n  try {\n    return Number(new Intl.DateTimeFormat('en-GB',\n      { timeZone: 'Asia/Karachi', hour: 'numeric', hour12: false })\n      .format(new Date(nowMs))) % 24;\n  } catch (e) { return new Date(nowMs).getHours(); }\n}\nfunction whenText(startMs) {\n  try {\n    return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi',\n      weekday: 'short', day: 'numeric', month: 'short',\n      hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(startMs));\n  } catch (e) { return new Date(startMs).toISOString(); }\n}\nfunction normMenu(raw) {\n  if (!Array.isArray(raw)) return [];\n  return raw.map(m => ({\n    serviceId: m.serviceId || m.service_id || null,\n    stylistLevel: m.stylistLevel || m.stylist_level || null,\n    pricePkr: (m.pricePkr !== undefined ? m.pricePkr : m.price_pkr),\n  })).filter(m => m.serviceId && m.stylistLevel && isPkr(m.pricePkr) && m.pricePkr > 0);\n}\nfunction menuPrice(menu, serviceId, stylistLevel) {\n  if (!serviceId || !stylistLevel) return null;\n  const p = priceFor(menu, serviceId, stylistLevel);\n  return (isPkr(p) && p > 0) ? p : null;\n}\nconst priceLine = p => (p !== null && p !== undefined)\n  ? ' Price from the salon menu: ' + fmt(p) + '.'\n  : ' Staff will confirm the price with you.';\nconst replyLine = 'Reply CONFIRM to confirm, CANCEL if you cannot come, ' +\n  'RESCHEDULE for a new time, or STOP to opt out.';\n// 8) Rebook and win-back check, fired daily by schedule or the webhook\n// with one client / visit record. Rebook windows come from the service\n// interval (due from interval-5 days to interval+14 days after the visit,\n// skipped when already rebooked). Win-back: first touch at 60-90 days\n// since the last visit, second from 90 days, never more than 2 touches.\n// Both are proactive: opted-out clients and quiet hours suppress them.\n// Price only from a supplied menu row, otherwise staff quote.\nconst b = $input.first().json.body || $input.first().json;\nconst c = b.client || b.visit || b;\nconst nowMs = Number.isFinite(b.now_ms) ? b.now_ms : Date.now();\nconst hour = localHour(b, nowMs);\nconst serviceFamily = String(c.service_family || c.serviceFamily || '').trim().toLowerCase() || null;\nconst completedMs = Number.isFinite(c.completed_ms) ? c.completed_ms : c.completedMs;\nconst lastVisitMs = Number.isFinite(c.last_visit_ms) ? c.last_visit_ms\n  : (Number.isFinite(c.lastVisitMs) ? c.lastVisitMs : completedMs);\nconst optedOut = c.opted_out === true || c.optedOut === true;\nconst winbackTouches = Number.isInteger(c.winback_touches) ? c.winback_touches\n  : (Number.isInteger(c.winbackTouches) ? c.winbackTouches : 0);\nconst name = firstName(c.client_first_name || c.client_name || c.name) || 'there';\nconst salon = String(c.salon_name || b.salon_name || 'the salon').trim() || 'the salon';\nconst service = String(serviceFamily || 'appointment').replace(/_/g, ' ');\nconst menu = normMenu(b.menu || c.menu);\nconst price = menuPrice(menu, c.service_id || c.serviceId, c.stylist_level || c.stylistLevel);\nconst rebook = Number.isFinite(completedMs) && rebookDue(\n  { serviceFamily, completedMs, rebooked: c.rebooked === true, optedOut }, nowMs);\nconst winback = Number.isFinite(lastVisitMs) && winbackDue(\n  { lastVisitMs, winbackTouches, optedOut }, nowMs);\nconst base = { client_id: c.client_id || c.id || null, phone: c.phone || null,\n  service_family: serviceFamily, local_hour: hour, now_ms: nowMs,\n  message_kind: 'proactive', deposit_charged: false,\n  rebook_due: !!rebook, winback_due: !!winback };\nlet out;\nif (optedOut) {\n  out = { status: 'NUDGE_SUPPRESSED', client_message: null, reason: 'client opted out (STOP)' };\n} else if (!rebook && !winback) {\n  out = { status: 'NO_NUDGE_DUE', client_message: null,\n    reason: winbackTouches >= 2\n      ? 'win-back cap reached (max 2 touches) and no rebook window open'\n      : 'outside the rebook window and not yet lapsed enough for win-back' };\n} else if (inQuietHours(hour)) {\n  out = { status: 'NUDGE_DEFERRED_QUIET_HOURS', client_message: null,\n    reason: 'quiet hours 21:00-09:00 - deferred, not sent at night' };\n} else if (rebook) {\n  out = { status: 'REBOOK_DUE', price_pkr: price,\n    price_source: price !== null ? 'salon_menu' : 'staff_quote_needed',\n    interval_days: SERVICE_INTERVAL_DAYS[serviceFamily],\n    client_message: `Assalamualaikum ${name}, it is about time for your next ${service} at ${salon}. Reply RESCHEDULE to book a time that suits you, or STOP to opt out.${priceLine(price)}` };\n} else {\n  out = { status: 'WINBACK_DUE', price_pkr: price,\n    price_source: price !== null ? 'salon_menu' : 'staff_quote_needed',\n    winback_touch: winbackTouches + 1, winback_touches_after: winbackTouches + 1,\n    client_message: `Assalamualaikum ${name}, we have missed you at ${salon}. Whenever you are ready for your next ${service}, reply RESCHEDULE and staff will book you in. Reply STOP to opt out.${priceLine(price)}` };\n}\nreturn [{ json: { ...base, ...out } }];"
+      },
+      "id": "a1157e0d-f47e-4de7-81c2-28db73fc89dc",
+      "name": "Check Rebook and Winback",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        1200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const SERVICE_INTERVAL_DAYS = { haircut: 28, colour: 42, facial: 30, beard: 14, manicure: 21, keratin: 90 };\nconst QUIET_START = 21; // 9pm local\nconst QUIET_END = 9;    // 9am local\nconst OFFER_WINDOW_MINUTES = 30;\nfunction inQuietHours(hour) { return hour >= QUIET_START || hour < QUIET_END; }\nfunction reminderDue(appt, nowMs) {\n  if (!['booked', 'confirmed'].includes(appt.status)) return null;\n  const mins = (appt.startMs - nowMs) / 60000;\n  if (mins <= 120 && mins > 0 && !appt.reminded2h) return 'T-2h';\n  if (mins <= 1440 && mins > 120 && !appt.reminded24h) return 'T-24h';\n  return null;\n}\nfunction parseReply(text) {\n  const t = String(text || '').trim().toUpperCase();\n  if (t === 'STOP') return 'stop';\n  if (['CONFIRM', 'YES', 'OK', 'AA JAUNGA', 'AA JAUNGI'].includes(t)) return 'confirm';\n  if (['CANCEL', 'NAHI', 'NAHI AA SAKTA', 'NAHI AA SAKTI'].includes(t)) return 'cancel';\n  if (['RESCHEDULE', 'TIME CHANGE', 'KAL'].includes(t)) return 'reschedule';\n  if (/(allergy|rash|burn|complaint|shikayat|bridal|dulhan|party booking)/i.test(t)) return 'handoff';\n  return 'unknown';\n}\nfunction matchWaitlist(slot, waitlist) {\n  return waitlist.filter(w =>\n    w.status === 'waiting' && !w.optedOut &&\n    w.serviceFamily === slot.serviceFamily &&\n    (!w.stylistId || w.stylistId === slot.stylistId) &&\n    slot.startMs >= w.earliestMs && slot.startMs <= w.latestMs\n  ).sort((a, b) => a.joinedMs - b.joinedMs);\n}\nfunction claimSlot(slot, clientId, nowMs) {\n  if (slot.status !== 'open') return { ok: false, reason: 'slot_' + slot.status };\n  if (nowMs > slot.offerExpiresMs) return { ok: false, reason: 'offer_expired' };\n  slot.status = 'locked';\n  slot.lockedBy = clientId;\n  return { ok: true };\n}\nfunction rebookDue(visit, nowMs) {\n  if (visit.rebooked || visit.optedOut) return false;\n  const interval = SERVICE_INTERVAL_DAYS[visit.serviceFamily];\n  if (!interval) return false;\n  const dueMs = visit.completedMs + (interval - 5) * 86400000;\n  return nowMs >= dueMs && nowMs <= visit.completedMs + (interval + 14) * 86400000;\n}\nfunction winbackDue(client, nowMs) {\n  if (client.optedOut || client.winbackTouches >= 2) return false;\n  const days = (nowMs - client.lastVisitMs) / 86400000;\n  if (client.winbackTouches === 0) return days >= 60 && days < 90;\n  return days >= 90;\n}\nfunction depositFlag(client) {\n  // Staff decide; the system only flags. Never auto-charges.\n  return client.noShowCount >= 2 ? 'deposit_recommended' : null;\n}\nfunction priceFor(menu, serviceId, stylistLevel) {\n  const row = menu.find(m => m.serviceId === serviceId && m.stylistLevel === stylistLevel);\n  return row ? row.pricePkr : null; // null => staff quote, never invent\n}\nfunction canMessage(client, hour) {\n  return !client.optedOut && !inQuietHours(hour);\n}\nconst fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nfunction localHour(b, nowMs) {\n  if (Number.isInteger(b.local_hour) && b.local_hour >= 0 && b.local_hour <= 23) return b.local_hour;\n  try {\n    return Number(new Intl.DateTimeFormat('en-GB',\n      { timeZone: 'Asia/Karachi', hour: 'numeric', hour12: false })\n      .format(new Date(nowMs))) % 24;\n  } catch (e) { return new Date(nowMs).getHours(); }\n}\nfunction whenText(startMs) {\n  try {\n    return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi',\n      weekday: 'short', day: 'numeric', month: 'short',\n      hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(startMs));\n  } catch (e) { return new Date(startMs).toISOString(); }\n}\nfunction normMenu(raw) {\n  if (!Array.isArray(raw)) return [];\n  return raw.map(m => ({\n    serviceId: m.serviceId || m.service_id || null,\n    stylistLevel: m.stylistLevel || m.stylist_level || null,\n    pricePkr: (m.pricePkr !== undefined ? m.pricePkr : m.price_pkr),\n  })).filter(m => m.serviceId && m.stylistLevel && isPkr(m.pricePkr) && m.pricePkr > 0);\n}\nfunction menuPrice(menu, serviceId, stylistLevel) {\n  if (!serviceId || !stylistLevel) return null;\n  const p = priceFor(menu, serviceId, stylistLevel);\n  return (isPkr(p) && p > 0) ? p : null;\n}\nconst priceLine = p => (p !== null && p !== undefined)\n  ? ' Price from the salon menu: ' + fmt(p) + '.'\n  : ' Staff will confirm the price with you.';\nconst replyLine = 'Reply CONFIRM to confirm, CANCEL if you cannot come, ' +\n  'RESCHEDULE for a new time, or STOP to opt out.';\n// WhatsApp send placeholder. Shapes and queues the outbound payload only:\n// no credentials are held here and no external call is made. At go-live,\n// replace this node with the WhatsApp Business API send using the salon\n// number and approved templates. Proactive messages are re-checked\n// against STOP and quiet hours here as a second guard; a STOP\n// acknowledgement and direct replies to an inbound message still go out.\nconst j = $input.first().json;\nconst text = j.client_message || null;\nconst kind = j.message_kind || 'proactive';\nconst hour = Number.isInteger(j.local_hour) ? j.local_hour : localHour(j, Date.now());\nlet send_status, reason = null;\nif (!text) { send_status = 'not_sent'; reason = j.reason || j.defer_reason || 'no message to send'; }\nelse if (j.opted_out === true && kind !== 'stop_ack') {\n  send_status = 'not_sent'; reason = 'client opted out (STOP)';\n} else if (kind === 'proactive' && inQuietHours(hour)) {\n  send_status = 'not_sent'; reason = 'quiet hours 21:00-09:00';\n} else { send_status = 'queued_for_whatsapp_api'; }\nreturn [{ json: { ...j, whatsapp: {\n  channel: 'whatsapp', to: j.phone || null, text,\n  message_kind: kind, send_status, reason,\n  credentials_included: false,\n  requires_at_go_live: 'salon WhatsApp Business API number and approved Meta templates',\n} } }];"
+      },
+      "id": "8fa84fd2-2935-401d-983d-72d5424195b7",
+      "name": "WhatsApp Send Rebook Winback",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        1200
+      ]
+    }
+  ],
+  "connections": {
+    "Booking Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Booking",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Booking": {
+      "main": [
+        [
+          {
+            "node": "Valid Booking?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Booking?": {
+      "main": [
+        [
+          {
+            "node": "Booking Confirmation",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Hold Booking",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Booking Confirmation": {
+      "main": [
+        [
+          {
+            "node": "WhatsApp Send Booking",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WhatsApp Send Booking": {
+      "main": [
+        [
+          {
+            "node": "Respond Booking",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hold Booking": {
+      "main": [
+        [
+          {
+            "node": "WhatsApp Send Held Booking",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WhatsApp Send Held Booking": {
+      "main": [
+        [
+          {
+            "node": "Respond Held Booking",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reminder Schedule": {
+      "main": [
+        [
+          {
+            "node": "Reminder Due Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reminder Webhook": {
+      "main": [
+        [
+          {
+            "node": "Reminder Due Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reminder Due Check": {
+      "main": [
+        [
+          {
+            "node": "WhatsApp Send Reminder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Client Reply Webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse Client Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Client Reply": {
+      "main": [
+        [
+          {
+            "node": "Offer Freed Slot to Waitlist",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Offer Freed Slot to Waitlist": {
+      "main": [
+        [
+          {
+            "node": "Staff Task Handoff",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Staff Task Handoff": {
+      "main": [
+        [
+          {
+            "node": "WhatsApp Send Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WhatsApp Send Reply": {
+      "main": [
+        [
+          {
+            "node": "Respond Client Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim Webhook": {
+      "main": [
+        [
+          {
+            "node": "Claim Freed Slot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim Freed Slot": {
+      "main": [
+        [
+          {
+            "node": "WhatsApp Send Claim",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WhatsApp Send Claim": {
+      "main": [
+        [
+          {
+            "node": "Respond Claim",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rebook Winback Schedule": {
+      "main": [
+        [
+          {
+            "node": "Check Rebook and Winback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rebook Winback Webhook": {
+      "main": [
+        [
+          {
+            "node": "Check Rebook and Winback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Rebook and Winback": {
+      "main": [
+        [
+          {
+            "node": "WhatsApp Send Rebook Winback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
