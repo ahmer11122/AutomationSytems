@@ -1,0 +1,8 @@
+{
+  "name": "restaurant-order-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Owner dashboard for Restaurant WhatsApp Order Recovery (Ahmer Ali — ). Zero dependencies: Node node:sqlite + http.",
+  "scripts": { "start": "node server.js", "seed": "node seed.js", "seed:reset": "node seed.js --reset", "test": "node test.js" },
+  "engines": { "node": ">=22.5" }
+}

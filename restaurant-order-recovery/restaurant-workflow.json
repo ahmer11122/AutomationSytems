@@ -1,0 +1,255 @@
+{
+  "name": "Restaurant WhatsApp Order Recovery - Ahmer Ali",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "restaurant-order-intake",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "r1",
+      "name": "Order Intake Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ],
+      "webhookId": "a58df012-b04e-5d15-a097-216c76145c83"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 1) Structured order intake -> validate against menu config. Nothing unvalidated reaches kitchen.\nconst b = $input.first().json.body || $input.first().json;\n// SAMPLE menu (labelled Sample in every output). Replace with client's real menu + prices at go-live.\nconst MENU = {\n  chicken_burger: { name: 'Chicken Burger (Sample)', price: 450 },\n  zinger_burger:  { name: 'Zinger Burger (Sample)',  price: 550 },\n  chicken_tikka:  { name: 'Chicken Tikka (Sample)',  price: 380 },\n  fries:          { name: 'Fries (Sample)',          price: 250 },\n  cold_drink:     { name: 'Cold Drink 345ml (Sample)', price: 120 },\n};\nconst CONFIG = { currency: 'PKR', delivery_fee: 150, free_delivery_above: 2000,\n  min_order: 300, cod_hold_above: 3000, eta_minutes: 45 };\nconst msg = String(b.message || b.text || '').trim();\nconst optOut = /^(stop|unsubscribe|band karo|mat bhejo)[.! ]*$/i.test(msg);\n// Pakistan phone normalize: 03xx..., 92..., +92... -> +92...\nlet phone = String(b.phone || b.from || '').replace(/[^0-9+]/g, '');\nif (phone.startsWith('00')) phone = '+' + phone.slice(2);\nelse if (phone.startsWith('0')) phone = '+92' + phone.slice(1);\nelse if (phone.startsWith('92')) phone = '+' + phone;\nconst phone_valid = /^\\+92\\d{10}$/.test(phone);\nconst name = String(b.name || 'Customer').trim().slice(0, 60) || 'Customer';\nconst address = String(b.address || '').trim().slice(0, 300);\nconst payment = ['cod','cash','cash_on_delivery'].includes(String(b.payment||'cod').toLowerCase()) ? 'COD' : 'ONLINE';\nconst rawItems = Array.isArray(b.items) ? b.items : [];\nconst errors = [], lines = [];\nif (!phone_valid) errors.push('valid Pakistan mobile number missing');\nif (address.length < 10) errors.push('full delivery address missing');\nif (!rawItems.length) errors.push('no items in order');\nfor (const it of rawItems) {\n  const id = String(it.id || it.item || '').toLowerCase().replace(/[\\s-]+/g,'_');\n  const qty = parseInt(it.qty ?? it.quantity ?? 1, 10);\n  if (!MENU[id]) { errors.push('item not on menu: ' + (id || '(blank)')); continue; }\n  if (!Number.isInteger(qty) || qty < 1 || qty > 20) { errors.push('bad quantity for ' + id); continue; }\n  lines.push({ id, name: MENU[id].name, qty, unit_price: MENU[id].price, line_total: MENU[id].price * qty });\n}\nconst subtotal = lines.reduce((s,l)=>s+l.line_total,0);\nif (lines.length && subtotal < CONFIG.min_order) errors.push('order below minimum ' + CONFIG.currency + ' ' + CONFIG.min_order);\nconst delivery_fee = subtotal >= CONFIG.free_delivery_above ? 0 : CONFIG.delivery_fee;\nreturn [{ json: {\n  order_id: 'ORD-' + Date.now().toString(36).toUpperCase(),\n  source: b.source || 'whatsapp', name, phone, phone_valid, address, payment,\n  notes: String(b.notes || '').slice(0,200), opt_out: optOut,\n  is_first_order: b.is_first_order === true,\n  items: lines, subtotal, delivery_fee, total: subtotal + delivery_fee,\n  currency: CONFIG.currency, eta_minutes: CONFIG.eta_minutes,\n  valid: errors.length === 0 && !optOut, errors, sample_config: true,\n  received_at: new Date().toISOString(),\n}}];"
+      },
+      "id": "r2",
+      "name": "Validate Order vs Menu",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "r3",
+      "name": "Valid Order?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        680,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 2) Fake-order guard + kitchen ticket (KOT) + customer confirmation.\n// First-time or large COD order is HELD for a staff confirmation call BEFORE cooking.\nconst j = $input.first().json;\nconst hold = j.payment === 'COD' && (j.is_first_order || j.total > 3000);\nconst status = hold ? 'HOLD_FOR_CONFIRMATION_CALL' : 'CONFIRMED_TO_KITCHEN';\nconst itemLines = j.items.map(l => `${l.qty} x ${l.name} = ${j.currency} ${l.line_total}`).join('\\n');\nconst kot = [\n  `KOT ${j.order_id}  [${status}]`, itemLines,\n  `Subtotal: ${j.currency} ${j.subtotal}  Delivery: ${j.currency} ${j.delivery_fee}  TOTAL: ${j.currency} ${j.total}`,\n  `Payment: ${j.payment}`, `Customer: ${j.name} ${j.phone}`, `Address: ${j.address}`,\n  j.notes ? `Notes: ${j.notes}` : '',\n].filter(Boolean).join('\\n');\nconst confirmation = hold\n  ? `Hi ${j.name}, your order ${j.order_id} (${j.currency} ${j.total}, ${j.payment}) is received. For first/large cash orders we make one quick confirmation call before cooking - please keep your phone nearby. Need a person? Reply HUMAN.`\n  : `Hi ${j.name}, order confirmed! ${j.order_id}\\n${itemLines}\\nTotal: ${j.currency} ${j.total} (${j.payment}). Estimated delivery: about ${j.eta_minutes} minutes. Need a person? Reply HUMAN.`;\nreturn [{ json: { ...j, status, kitchen_ticket: kot, customer_confirmation: confirmation,\n  staff_alert: hold ? `[HOLD] Call ${j.name} ${j.phone} to confirm ${j.order_id} (${j.currency} ${j.total} COD) before cooking.` : `[NEW ORDER] ${j.order_id} ${j.currency} ${j.total} ${j.payment} - sent to kitchen.` } }];"
+      },
+      "id": "r4",
+      "name": "Fake-Order Guard + KOT + Confirmation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "r5",
+      "name": "Respond Order Result",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1120,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Invalid / opt-out: tell customer exactly what is missing. Never confirm, never send to kitchen.\nconst j = $input.first().json;\nconst text = j.opt_out\n  ? 'You are unsubscribed. No more messages from us. Reply START to rejoin.'\n  : `Hi ${j.name}, we could not confirm your order yet. Please send: ${j.errors.join('; ')}. Or reply HUMAN and our team will help.`;\nreturn [{ json: { ...j, status: j.opt_out ? 'OPTED_OUT' : 'NEEDS_DETAILS', customer_reply: text, kitchen_ticket: null } }];"
+      },
+      "id": "r6",
+      "name": "Ask For Missing Details",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "r7",
+      "name": "Respond Needs Details",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1120,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "restaurant-order-status",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "r8",
+      "name": "Order Status Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        640
+      ],
+      "webhookId": "08cc1941-7fd1-5f04-8c4c-ce749843390d"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Order status webhook: staff/rider updates -> one clear customer message. Unknown status is rejected, not guessed.\nconst b = $input.first().json.body || $input.first().json;\nconst order_id = String(b.order_id || '').trim();\nconst s = String(b.status || '').toLowerCase().replace(/[\\s-]+/g,'_');\nconst MAP = {\n  accepted: 'accepted by the kitchen', preparing: 'being prepared',\n  out_for_delivery: 'out for delivery - please keep your phone nearby',\n  delivered: 'delivered. Thank you for ordering with us!',\n  cancelled: 'cancelled. If this is a mistake, reply HUMAN.',\n};\nconst ok = !!order_id && !!MAP[s];\nreturn [{ json: { order_id, status: ok ? s.toUpperCase() : 'REJECTED_UNKNOWN_STATUS',\n  customer_message: ok ? `Order ${order_id} is ${MAP[s]}` : null,\n  error: ok ? null : 'order_id and a known status (accepted/preparing/out_for_delivery/delivered/cancelled) are required' } }];"
+      },
+      "id": "r9",
+      "name": "Build Status Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "r10",
+      "name": "Respond Status",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        680,
+        640
+      ]
+    }
+  ],
+  "connections": {
+    "Order Intake Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Order vs Menu",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Order vs Menu": {
+      "main": [
+        [
+          {
+            "node": "Valid Order?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Order?": {
+      "main": [
+        [
+          {
+            "node": "Fake-Order Guard + KOT + Confirmation",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ask For Missing Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fake-Order Guard + KOT + Confirmation": {
+      "main": [
+        [
+          {
+            "node": "Respond Order Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask For Missing Details": {
+      "main": [
+        [
+          {
+            "node": "Respond Needs Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Order Status Webhook": {
+      "main": [
+        [
+          {
+            "node": "Build Status Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Status Message": {
+      "main": [
+        [
+          {
+            "node": "Respond Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Restaurant Orders — Ahmer Ali</title>
+<style>
+:root{--bg:#fbfbfa;--surface:#fff;--text:#1a2b1f;--dim:#6b7568;--border:#e7eae3;
+--accent:#7fae00;--accent-soft:#f0f6df;--ink:#15301d;--lime:#c8f53a;--red:#b3261e;--amber:#9a6200;
+--ease-out:cubic-bezier(.23,1,.32,1)}
+*{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;
+background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased}
+.tnum{font-variant-numeric:tabular-nums}
+button{font:inherit;cursor:pointer;min-height:2.25rem}
+.btn{transition:background-color 150ms ease,color 150ms ease,border-color 150ms ease,transform 160ms var(--ease-out)}
+.btn:active{transform:scale(.97)}
+.app{display:flex;min-height:100dvh;width:100%}
+aside{width:232px;flex-shrink:0;border-right:1px solid var(--border);background:var(--surface);
+padding:18px 14px;display:flex;flex-direction:column;gap:4px;transition:width 200ms var(--ease-out)}
+aside.closed{width:64px}aside.closed .lbl,aside.closed .brand-text{display:none}
+.brand{display:flex;align-items:center;gap:10px;padding:2px 8px 16px}
+.brand b{font-size:15px;letter-spacing:-.01em;display:block}
+.brand span{font-size:12px;color:var(--dim)}
+nav{display:flex;flex-direction:column;gap:2px}
+nav button{display:flex;align-items:center;gap:10px;border:0;background:none;text-align:left;
+padding:9px 10px;border-radius:8px;font-size:14px;font-weight:500;color:#33463a}
+nav button:hover{background:#f4f7ec}nav button.on{background:var(--accent-soft);color:var(--ink);font-weight:600}
+nav .count{margin-left:auto;font-size:12px;color:var(--dim)}
+.collapse{margin-top:auto;border:0;background:none;color:var(--dim);text-align:left;padding:9px 10px;font-size:13px;border-radius:8px}
+.collapse:hover{background:#f4f7ec}
+main{flex:1;min-width:0;padding:22px 28px 40px}
+.top{display:flex;align-items:center;gap:12px;margin-bottom:20px}
+.top h1{font-size:20px;letter-spacing:-.02em;margin:0}
+.top .live{margin-left:auto;font-size:12px;font-weight:600;color:var(--accent)}
+.burger{display:none;border:1px solid var(--border);background:var(--surface);border-radius:8px;width:38px;padding:0;font-size:17px}
+.stats{display:grid;grid-template-columns:repeat(6,1fr);border-top:1px solid var(--border);
+border-bottom:1px solid var(--border);margin-bottom:26px}
+.stat{padding:14px 16px 14px 0}.stat+.stat{border-left:1px solid var(--border);padding-left:16px}
+.stat b{font-size:24px;font-weight:650;letter-spacing:-.02em;display:block}
+.stat span{font-size:12px;color:var(--dim)}
+.stat.alert b{color:var(--amber)}.stat.urgent b{color:var(--red)}
+h2{font-size:15px;font-weight:600;letter-spacing:-.01em;margin:0 0 6px}
+.row{display:flex;align-items:center;gap:14px;padding:13px 0;border-top:1px solid var(--border)}
+.row:first-of-type{border-top:0}
+.avatar{width:36px;height:36px;flex-shrink:0;border-radius:50%;background:#eef3e2;color:#46601f;
+display:grid;place-items:center;font-weight:600;font-size:13px}
+.grow{flex:1;min-width:0}.grow b{font-size:14px;font-weight:600}
+.sub{font-size:13px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.status{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:500;color:#33463a;white-space:nowrap}
+.dot{width:6px;height:6px;border-radius:99px;flex-shrink:0}
+.amount{font-size:14px;font-weight:600;text-align:right;white-space:nowrap}
+.risk{width:84px;flex-shrink:0}.risk .top-line{display:flex;justify-content:space-between;font-size:12px}
+.risk .bar{margin-top:4px;height:3px;border-radius:99px;background:#ecefe7;overflow:hidden}
+.risk .fill{height:100%;border-radius:99px;transition:width 240ms var(--ease-out)}
+.actions{display:flex;gap:6px;flex-wrap:wrap}
+.act{border:1px solid #e0e4da;background:var(--surface);border-radius:8px;padding:6px 12px;
+font-size:13px;font-weight:500;color:#33463a}
+.act:hover{border-color:#c9d4ba;background:#f7faf0}
+.act.primary{background:var(--ink);border-color:var(--ink);color:#fff}
+.act.primary:hover{background:#1e4229}
+.chart{margin:8px 0 30px;max-width:720px}
+.bar-row{display:grid;grid-template-columns:170px 1fr 32px;gap:12px;align-items:center;padding:5px 0;font-size:13px}
+.bar-row .track{height:14px;background:#f0f2ea;border-radius:4px;overflow:hidden}
+.bar-row .fill{height:100%;background:var(--accent);border-radius:4px;transition:width 240ms var(--ease-out)}
+.bar-row .n{text-align:right;color:var(--dim)}
+.empty{color:var(--dim);font-size:14px;padding:18px 0}
+.evt{display:flex;gap:14px;padding:10px 0;border-top:1px solid var(--border);font-size:13px}
+.evt:first-of-type{border-top:0}.evt time{color:var(--dim);white-space:nowrap}
+.task-urgent b{color:var(--red)}
+section.view{display:none}section.view.on{display:block;animation:fade 200ms var(--ease-out) both}
+@keyframes fade{from{opacity:0}}
+@media(prefers-reduced-motion:reduce){.btn:active{transform:none}section.view.on{animation:none}}
+@media(max-width:1100px){.stats{grid-template-columns:repeat(3,1fr)}
+.stat:nth-child(4){border-left:0;padding-left:0}.stat{border-top:1px solid var(--border)}
+.stat:nth-child(-n+3){border-top:0}}
+@media(max-width:760px){
+aside{position:fixed;inset:0 auto 0 0;z-index:60;transform:translateX(-100%);transition:transform 240ms var(--ease-out)}
+aside.open{transform:none;box-shadow:0 0 40px rgba(0,0,0,.18)}
+aside.closed{width:232px}aside.closed .lbl,aside.closed .brand-text{display:block}
+.burger{display:block}main{padding:16px 16px 32px}
+.stats{grid-template-columns:repeat(2,1fr)}
+.stat{border-top:1px solid var(--border);padding-left:0}
+.stat:nth-child(odd){border-left:0;padding-left:0}
+.stat:nth-child(even){border-left:1px solid var(--border);padding-left:14px}
+.stat:nth-child(-n+2){border-top:0}
+.row{display:grid;grid-template-columns:36px 1fr auto;column-gap:12px;row-gap:8px}
+.row .avatar{grid-row:1}.row .grow{grid-column:2}.row .amount{grid-column:3;grid-row:1}
+.row .status{grid-column:2;grid-row:2}.row .actions{grid-row:3}
+.row .actions{grid-column:2/4}.row .actions .act{flex:1}
+.sub{white-space:normal}.bar-row{grid-template-columns:120px 1fr 28px}}
+
+.tag{font-size:11px;font-weight:600;color:var(--dim);border:1px solid var(--border);
+border-radius:99px;padding:1px 7px;vertical-align:1px}
+.when{font-size:13px;font-weight:600;text-align:right;white-space:nowrap}
+.when span{display:block;font-size:12px;font-weight:400;color:var(--dim)}
+@media(max-width:760px){.row .when{grid-column:3;grid-row:1}}
+</style></head><body>
+<div class="app">
+<aside id="side">
+  <div class="brand">
+    <div class="brand-text"><b>Ahmer Ali</b><span>Restaurant orders</span></div>
+  </div>
+  <nav id="nav"></nav>
+  <button class="collapse btn" id="collapse" aria-label="Collapse sidebar">‹ <span class="lbl">Collapse</span></button>
+</aside>
+<main>
+  <div class="top">
+    <button class="burger btn" id="burger" aria-label="Open menu">☰</button>
+    <h1 id="title">Overview</h1>
+    <span class="live">● Live</span>
+  </div>
+  <section class="view on" id="view-overview">
+    <div class="stats" id="stats"></div>
+    <h2>Orders by status</h2>
+    <div class="chart" id="chart"></div>
+    <h2>Needs attention</h2>
+    <div id="attention"></div>
+  </section>
+  <section class="view" id="view-orders"><h2>All orders</h2><div id="orders"></div></section>
+  <section class="view" id="view-kitchen"><h2>Kitchen and delivery</h2><div id="kitchen"></div></section>
+  <section class="view" id="view-activity"><h2>Activity</h2><div id="activity"></div></section>
+</main>
+</div>
+<script>
+const LABEL={kitchen:'In kitchen',hold:'On hold — call',needs_details:'Needs details',
+accepted:'Accepted',preparing:'Preparing',out_for_delivery:'Out for delivery',
+delivered:'Delivered',cancelled:'Cancelled'};
+const DOT={kitchen:'#7fae00',hold:'#c07f00',needs_details:'#c2512f',accepted:'#6d8f3a',
+preparing:'#a8861b',out_for_delivery:'#4c9455',delivered:'#15301d',cancelled:'#b6bcb0'};
+const NEXT={hold:[['kitchen','Release to kitchen'],['cancelled','Cancel']],
+kitchen:[['preparing','Start preparing'],['cancelled','Cancel']],
+accepted:[['preparing','Start preparing'],['cancelled','Cancel']],
+preparing:[['out_for_delivery','Out for delivery'],['cancelled','Cancel']],
+out_for_delivery:[['delivered','Delivered']],
+needs_details:[['cancelled','Cancel']]};
+const VIEWS=[['overview','Overview'],['orders','Orders'],['kitchen','Kitchen'],['activity','Activity']];
+let view='overview', data={orders:[],stats:{},events:[]};
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const initials=n=>(n||'?').trim().split(/\s+/).slice(0,2).map(w=>w[0]||'').join('').toUpperCase()||'?';
+const tag=o=>o.is_sample?' <span class="tag">Sample</span>':'';
+const money=o=>esc(o.currency||'PKR')+' '+Number(o.total||0).toLocaleString('en-US');
+function orderRow(o){
+ const items=(o.items||[]).map(i=>i.qty+' × '+i.name).join(', ');
+ return `<div class="row"><span class="avatar">${esc(initials(o.name))}</span>
+  <div class="grow"><b>${esc(o.name||'Customer')}</b>${tag(o)} <span class="sub">· ${esc(o.order_id)}</span>
+   <div class="sub">${esc(items||'No items yet')}${o.payment?' · '+esc(o.payment):''}</div>
+   <div class="sub">${esc(o.address||'No address yet')}${o.phone?' · '+esc(o.phone):''}</div>
+   ${o.errors&&o.errors.length?`<div class="sub">Missing: ${o.errors.map(esc).join('; ')}</div>`:''}
+   ${o.status==='hold'&&o.staff_alert?`<div class="sub">${esc(o.staff_alert)}</div>`:''}</div>
+  <span class="status"><span class="dot" style="background:${DOT[o.status]||'#7fae00'}"></span>${esc(LABEL[o.status]||o.status)}</span>
+  <span class="amount tnum">${money(o)}</span>
+  ${NEXT[o.status]?`<span class="actions">${NEXT[o.status].map(([s,l],i)=>
+    `<button class="act btn ${i===0?'primary':''}" onclick="move('${esc(o.order_id)}','${s}')">${l}</button>`).join('')}</span>`:''}
+ </div>`;}
+async function move(id,status){const r=await fetch('/api/orders/'+encodeURIComponent(id)+'/status',
+ {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({status})});
+ if(!r.ok)alert((await r.json()).error||'Could not move order');load();}
+function render(){
+ const s=data.stats, by=s.by_status||{}, n=k=>(by[k]||{}).count||0;
+ const inKitchen=n('kitchen')+n('accepted')+n('preparing');
+ document.getElementById('nav').innerHTML=VIEWS.map(([v,l])=>
+  `<button class="btn ${view===v?'on':''}" onclick="go('${v}')"><span class="lbl">${l}</span>${
+   v==='orders'?`<span class="count tnum">${data.orders.length}</span>`:''}${
+   v==='kitchen'&&inKitchen?`<span class="count tnum">${inKitchen}</span>`:''}</button>`).join('');
+ document.getElementById('title').textContent=VIEWS.find(([v])=>v===view)[1];
+ VIEWS.forEach(([v])=>document.getElementById('view-'+v).classList.toggle('on',view===v));
+ document.getElementById('stats').innerHTML=`
+  <div class="stat"><b class="tnum">${s.total_orders??0}</b><span>Orders</span></div>
+  <div class="stat ${n('hold')?'alert':''}"><b class="tnum">${n('hold')}</b><span>On hold — call first</span></div>
+  <div class="stat"><b class="tnum">${inKitchen}</b><span>In kitchen</span></div>
+  <div class="stat"><b class="tnum">${n('out_for_delivery')}</b><span>Out for delivery</span></div>
+  <div class="stat"><b class="tnum">${n('delivered')}</b><span>Delivered</span></div>
+  <div class="stat"><b class="tnum">PKR ${Number(s.pipeline_value_pkr||0).toLocaleString('en-US')}</b><span>Order value</span></div>`;
+ const stages=Object.entries(by).map(([status,v])=>({status,n:v.count})).sort((a,b)=>b.n-a.n),
+  max=Math.max(1,...stages.map(x=>x.n));
+ document.getElementById('chart').innerHTML=stages.length?stages.map(x=>
+  `<div class="bar-row"><span>${esc(LABEL[x.status]||x.status)}</span>
+   <span class="track"><span class="fill" style="display:block;width:${Math.round(x.n/max*100)}%"></span></span>
+   <span class="n tnum">${x.n}</span></div>`).join(''):'<p class="empty">No orders yet.</p>';
+ const attn=data.orders.filter(o=>['hold','needs_details'].includes(o.status));
+ document.getElementById('attention').innerHTML=attn.length?attn.map(orderRow).join('')
+  :'<p class="empty">Nothing needs attention. Held and incomplete orders appear here.</p>';
+ document.getElementById('orders').innerHTML=data.orders.length?data.orders.map(orderRow).join('')
+  :'<p class="empty">No orders yet. New WhatsApp orders appear here automatically.</p>';
+ const kitchen=data.orders.filter(o=>['kitchen','accepted','preparing','out_for_delivery'].includes(o.status));
+ document.getElementById('kitchen').innerHTML=kitchen.length?kitchen.map(orderRow).join('')
+  :'<p class="empty">Kitchen is clear. Confirmed orders appear here.</p>';
+ document.getElementById('activity').innerHTML=data.events.length?data.events.map(e=>
+  `<div class="evt"><time>${esc(new Date(e.created_at.replace(' ','T')+'Z').toLocaleString('en-GB',{timeZone:'Asia/Karachi',day:'numeric',month:'short',hour:'numeric',minute:'2-digit'}))}</time>
+   <span><b>${esc(e.order_id)}</b> · ${esc(String(e.detail||e.event).replace(/_/g,' '))}</span></div>`).join('')
+  :'<p class="empty">No activity yet.</p>';
+}
+function go(v){view=v;document.getElementById('side').classList.remove('open');render();}
+document.getElementById('burger').onclick=()=>document.getElementById('side').classList.toggle('open');
+document.getElementById('collapse').onclick=()=>document.getElementById('side').classList.toggle('closed');
+async function load(){
+ const [a,e]=await Promise.all([fetch('/api/orders'),fetch('/api/events')]);
+ data={...(await a.json()),events:(await e.json()).events};render();}
+load();setInterval(load,5000);
+</script></body></html>
