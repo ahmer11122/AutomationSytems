@@ -1,0 +1,393 @@
+{
+  "name": "School Fee Recovery (Ahmer Ali)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "school-voucher",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "67cd3601-eb70-46c0-8391-bb1a5985ea4e",
+      "name": "Voucher Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "school-voucher"
+    },
+    {
+      "parameters": {
+        "jsCode": "const fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nfunction normOptions(raw) {\n  const labels = { jazzcash: 'JazzCash', easypaisa: 'Easypaisa',\n    bank: 'Bank transfer', cash: 'Cash at school office' };\n  const out = [];\n  const push = (type, detail) => {\n    const t = String(type || '').toLowerCase().replace(/[^a-z]/g, '');\n    if (!labels[t] && t !== 'other') return;\n    if (detail === true) detail = '';\n    if (typeof detail !== 'string' && typeof detail !== 'number') return;\n    out.push({ type: t, label: labels[t] || 'Other', detail: String(detail).trim().slice(0, 120) });\n  };\n  if (Array.isArray(raw)) raw.forEach(o => o && push(o.type, o.detail ?? o.label ?? true));\n  else if (raw && typeof raw === 'object')\n    Object.entries(raw).forEach(([k, v]) => { if (v) push(k, v); });\n  return out;\n}\nconst optionsLine = opts => opts.length\n  ? 'Pay by: ' + opts.map(o => o.label + (o.detail ? ' ' + o.detail : '')).join(' | ') + '.'\n  : '';\nconst replyLine = 'Reply 1 if paid, 2 if you need time (installment request), ' +\n  '3 if the amount looks wrong, HUMAN to talk to the school office, or STOP to opt out.';\n// 1) Voucher intake -> one clear fee message. School sends student, class,\n// parent phone (PK), fee lines with ITS amounts, sibling discount, arrears\n// carried forward, due date and the payment options it accepts.\nconst b = $input.first().json.body || $input.first().json;\nconst msg = String(b.message || b.text || '').trim();\nconst opt_out = /^(stop|unsubscribe)[.! ]*$/i.test(msg);\nconst { phone, valid: phone_valid } = normPhone(b.parent_phone || b.phone || b.from);\nconst student_name = String(b.student_name || '').trim().slice(0, 60);\nconst class_name = String(b.class_name || b.class || '').trim().slice(0, 40);\nconst parent_name = String(b.parent_name || '').trim().slice(0, 60);\nconst school_name = String(b.school_name || 'School').trim().slice(0, 80) || 'School';\nconst fee_month = String(b.fee_month || '').trim().slice(0, 40);\nconst due_date = String(b.due_date || '').trim();\nconst due_ok = /^\\d{4}-\\d{2}-\\d{2}$/.test(due_date) &&\n  !Number.isNaN(Date.parse(due_date + 'T00:00:00Z')) &&\n  new Date(due_date + 'T00:00:00Z').toISOString().slice(0, 10) === due_date;\nconst raw_lines = Array.isArray(b.fee_lines) ? b.fee_lines : [];\nconst errors = [];\nif (!phone_valid) errors.push('valid Pakistani parent mobile number missing (+92 / 03xx)');\nif (!student_name) errors.push('student name missing');\nif (!class_name) errors.push('class missing');\nif (!due_ok) errors.push('valid due date missing (YYYY-MM-DD)');\nif (!raw_lines.length) errors.push('at least one fee line needed');\nconst fee_lines = raw_lines.map((l, i) => ({\n  name: String((l && l.name) || ('Fee ' + (i + 1))).trim().slice(0, 80),\n  amount_pkr: (l && isPkr(l.amount_pkr) && l.amount_pkr > 0) ? l.amount_pkr : null,\n}));\nfee_lines.forEach(l => {\n  if (l.amount_pkr === null) errors.push('school amount missing for: ' + l.name);\n});\nconst subtotal_pkr = fee_lines.reduce((a, l) => a + (l.amount_pkr || 0), 0);\nlet sibling_discount_pkr = 0;\nconst has_disc_amt = b.sibling_discount_pkr !== undefined && b.sibling_discount_pkr !== null;\nconst has_disc_pct = b.sibling_discount_percent !== undefined && b.sibling_discount_percent !== null;\nif (has_disc_amt && has_disc_pct) errors.push('give sibling discount as amount or percent, not both');\nelse if (has_disc_amt) {\n  if (isPkr(b.sibling_discount_pkr)) sibling_discount_pkr = b.sibling_discount_pkr;\n  else errors.push('sibling discount amount invalid');\n} else if (has_disc_pct) {\n  if (typeof b.sibling_discount_percent === 'number' &&\n      b.sibling_discount_percent >= 0 && b.sibling_discount_percent <= 100)\n    sibling_discount_pkr = Math.round(subtotal_pkr * b.sibling_discount_percent / 100);\n  else errors.push('sibling discount percent invalid (0-100)');\n}\nif (sibling_discount_pkr > subtotal_pkr) errors.push('sibling discount is more than the fee subtotal');\nlet arrears_pkr = 0;\nif (b.arrears_pkr !== undefined && b.arrears_pkr !== null) {\n  if (isPkr(b.arrears_pkr)) arrears_pkr = b.arrears_pkr;\n  else errors.push('arrears amount invalid');\n}\nconst late_fine_configured = b.late_fine_configured === true;\nlet late_fine_pkr = null;\nif (late_fine_configured) {\n  if (isPkr(b.late_fine_pkr) && b.late_fine_pkr > 0) late_fine_pkr = b.late_fine_pkr;\n  else errors.push('late fine is switched on but the school fine amount is missing');\n}\nconst total_pkr = subtotal_pkr - sibling_discount_pkr + arrears_pkr;\nif (fee_lines.length && total_pkr <= 0) errors.push('voucher total is not above zero');\nconst payment_options = normOptions(b.payment_options);\n// Office priority: arrears carried in and larger balances need watching.\nlet score = 0; const reasons = [];\nif (arrears_pkr > 0) { score += 40; reasons.push('arrears carried ' + fmt(arrears_pkr)); }\nif (total_pkr >= 15000) { score += 30; reasons.push('voucher ' + fmt(total_pkr)); }\nelse if (total_pkr >= 8000) { score += 20; reasons.push('voucher ' + fmt(total_pkr)); }\nelse if (total_pkr > 0) { score += 10; reasons.push('voucher ' + fmt(total_pkr)); }\nif (due_ok) {\n  const days = Math.round((Date.parse(due_date + 'T00:00:00Z') - Date.now()) / 86400000);\n  if (days <= 3) { score += 20; reasons.push('due in ' + days + ' day(s)'); }\n}\nscore = Math.min(100, score);\nconst priority = score >= 70 ? 'HOT' : score >= 45 ? 'WARM' : 'STANDARD';\nreturn [{ json: {\n  voucher_id: String(b.voucher_id || ('FEE-' + Date.now().toString(36).toUpperCase())),\n  student_id: b.student_id ? String(b.student_id).slice(0, 40) : null,\n  student_name, class_name, parent_name, school_name, fee_month,\n  phone, phone_valid, fee_lines, subtotal_pkr, sibling_discount_pkr, arrears_pkr,\n  total_pkr, balance_pkr: total_pkr, due_date: due_ok ? due_date : null,\n  payment_options, late_fine_configured, late_fine_pkr,\n  opt_out, priority_score: score, priority, priority_reasons: reasons,\n  valid: errors.length === 0 && !opt_out, errors,\n  received_at: new Date().toISOString(),\n} }];"
+      },
+      "id": "61caaa8d-050d-47db-805c-9eea885a1ed4",
+      "name": "Validate Voucher",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "76fadcaa-1d1a-4046-9a1c-0ce8d3c282f4",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "337bbd0a-e11b-4beb-b60d-58b66779040e",
+      "name": "Valid Voucher?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nfunction normOptions(raw) {\n  const labels = { jazzcash: 'JazzCash', easypaisa: 'Easypaisa',\n    bank: 'Bank transfer', cash: 'Cash at school office' };\n  const out = [];\n  const push = (type, detail) => {\n    const t = String(type || '').toLowerCase().replace(/[^a-z]/g, '');\n    if (!labels[t] && t !== 'other') return;\n    if (detail === true) detail = '';\n    if (typeof detail !== 'string' && typeof detail !== 'number') return;\n    out.push({ type: t, label: labels[t] || 'Other', detail: String(detail).trim().slice(0, 120) });\n  };\n  if (Array.isArray(raw)) raw.forEach(o => o && push(o.type, o.detail ?? o.label ?? true));\n  else if (raw && typeof raw === 'object')\n    Object.entries(raw).forEach(([k, v]) => { if (v) push(k, v); });\n  return out;\n}\nconst optionsLine = opts => opts.length\n  ? 'Pay by: ' + opts.map(o => o.label + (o.detail ? ' ' + o.detail : '')).join(' | ') + '.'\n  : '';\nconst replyLine = 'Reply 1 if paid, 2 if you need time (installment request), ' +\n  '3 if the amount looks wrong, HUMAN to talk to the school office, or STOP to opt out.';\n// 2) Voucher message: breakdown, discount, arrears, total, due date, the\n// payment options the school configured, one-tap reply options.\nconst j = $input.first().json;\nconst lines = j.fee_lines.map(l => `- ${l.name}: ${fmt(l.amount_pkr)}`);\nif (j.sibling_discount_pkr > 0) lines.push(`- Sibling discount: -${fmt(j.sibling_discount_pkr)}`);\nif (j.arrears_pkr > 0) lines.push(`- Previous balance carried forward: ${fmt(j.arrears_pkr)}`);\nconst opts = optionsLine(j.payment_options);\nconst fine = j.late_fine_configured\n  ? ` A late fine of ${fmt(j.late_fine_pkr)} applies after the due date, as set by the school.`\n  : '';\nreturn [{ json: { ...j, status: 'VOUCHER_SENT', money_confirmed: false,\n  parent_reply: `Assalamualaikum${j.parent_name ? ' ' + j.parent_name : ''}, ${j.school_name} fee voucher for ${j.student_name} (${j.class_name})${j.fee_month ? ', ' + j.fee_month : ''}:\\n${lines.join('\\n')}\\nTotal payable: ${fmt(j.total_pkr)}. Due date: ${j.due_date}.${fine}${opts ? '\\n' + opts : ''}\\n${replyLine}`,\n  office_alert: `[${j.priority} ${j.priority_score}] Voucher ${j.voucher_id} sent: ${j.student_name} (${j.class_name}), ${j.phone}, total ${fmt(j.total_pkr)} due ${j.due_date}${j.arrears_pkr ? ', arrears ' + fmt(j.arrears_pkr) : ''}. Reasons: ${j.priority_reasons.join(', ')}.`,\n} }];"
+      },
+      "id": "444de0e3-dfdd-4283-9a2c-97a1e3083881",
+      "name": "Send Voucher",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "53ddcfa9-cc6f-430f-a7a4-a4eb5a539807",
+      "name": "Respond Voucher",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const j = $input.first().json;\nif (j.opt_out) return [{ json: { ...j, status: 'OPTED_OUT', money_confirmed: false,\n  parent_reply: 'You have been unsubscribed from school fee messages. Reply START anytime to opt back in, or contact the school office.' } }];\nreturn [{ json: { ...j, status: 'NEEDS_DETAILS', money_confirmed: false,\n  office_alert: `[VOUCHER HELD] ${j.voucher_id} not sent: ${j.errors.join('; ')}. Fix and resend - no amount was guessed.`,\n  parent_reply: 'Assalamualaikum, the school office is preparing the fee voucher and will send it shortly with the full breakdown. Need a person? Reply HUMAN.' } }];"
+      },
+      "id": "da8a5c72-e9e4-47e0-ace9-791c6173d58e",
+      "name": "Hold Voucher",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "4d6d2171-826a-4c0c-bf41-706d115f7014",
+      "name": "Respond Held",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        880,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "school-reminder",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "bfa84f78-d2ab-4e95-b544-06fdf3f4b5f4",
+      "name": "Reminder Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        320
+      ],
+      "webhookId": "school-reminder"
+    },
+    {
+      "parameters": {
+        "jsCode": "const fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nfunction normOptions(raw) {\n  const labels = { jazzcash: 'JazzCash', easypaisa: 'Easypaisa',\n    bank: 'Bank transfer', cash: 'Cash at school office' };\n  const out = [];\n  const push = (type, detail) => {\n    const t = String(type || '').toLowerCase().replace(/[^a-z]/g, '');\n    if (!labels[t] && t !== 'other') return;\n    if (detail === true) detail = '';\n    if (typeof detail !== 'string' && typeof detail !== 'number') return;\n    out.push({ type: t, label: labels[t] || 'Other', detail: String(detail).trim().slice(0, 120) });\n  };\n  if (Array.isArray(raw)) raw.forEach(o => o && push(o.type, o.detail ?? o.label ?? true));\n  else if (raw && typeof raw === 'object')\n    Object.entries(raw).forEach(([k, v]) => { if (v) push(k, v); });\n  return out;\n}\nconst optionsLine = opts => opts.length\n  ? 'Pay by: ' + opts.map(o => o.label + (o.detail ? ' ' + o.detail : '')).join(' | ') + '.'\n  : '';\nconst replyLine = 'Reply 1 if paid, 2 if you need time (installment request), ' +\n  '3 if the amount looks wrong, HUMAN to talk to the school office, or STOP to opt out.';\n// 3) Reminder ladder fired by schedule: D-3, due day, D+3, D+10. Suppressed\n// if paid, opted out, that step already sent, or reminders paused by a\n// dispute. Tone firms up; amount and payment options every time; the copy\n// never threatens the child.\nconst b = $input.first().json.body || $input.first().json;\nconst v = b.voucher || {};\nconst stepMap = { 'd-3': 'd_minus_3', 'd_minus_3': 'd_minus_3',\n  'due': 'due_day', 'due_day': 'due_day', 'd0': 'due_day',\n  'd+3': 'd_plus_3', 'd_plus_3': 'd_plus_3',\n  'd+10': 'd_plus_10', 'd_plus_10': 'd_plus_10' };\nconst step = stepMap[String(b.step || '').trim().toLowerCase()] || null;\nconst balance = isPkr(v.balance_pkr) ? v.balance_pkr\n  : (isPkr(v.total_pkr) ? v.total_pkr : null);\nconst opts = normOptions(v.payment_options);\nconst who = `${v.student_name || 'your child'}${v.class_name ? ' (' + v.class_name + ')' : ''}`;\nconst open = balance !== null ? ` Balance payable: ${fmt(balance)}${v.due_date ? ', due date ' + v.due_date : ''}.` : '';\nconst pay = optionsLine(opts) ? '\\n' + optionsLine(opts) : '';\nlet out;\nif (!step) {\n  out = { status: 'REMINDER_SUPPRESSED', reason: 'unknown reminder step: ' + String(b.step || '') };\n} else if (v.opted_out === true || v.status === 'OPTED_OUT' || v.status === 'opted_out') {\n  out = { status: 'REMINDER_SUPPRESSED', step, reason: 'parent opted out' };\n} else if (v.paid === true || v.status === 'PAID_IN_FULL' || v.status === 'paid_in_full' || balance === 0) {\n  out = { status: 'REMINDER_SUPPRESSED', step, reason: 'fee already paid' };\n} else if (v.reminders_paused === true || v.dispute_paused === true ||\n           v.status === 'DISPUTE_PAUSED' || v.status === 'dispute_paused') {\n  out = { status: 'REMINDER_SUPPRESSED', step, reason: 'reminders paused (dispute with office)' };\n} else if (Array.isArray(v.reminders_sent) && v.reminders_sent.includes(step)) {\n  out = { status: 'REMINDER_SUPPRESSED', step, reason: 'step already sent: ' + step };\n} else if (balance === null) {\n  out = { status: 'REMINDER_SUPPRESSED', step, reason: 'balance amount missing - office to fix, no amount guessed',\n    office_alert: `[REMINDER HELD] Voucher ${v.voucher_id || ''} ${step} not sent: balance amount missing.` };\n} else if (step === 'd_minus_3') {\n  out = { status: 'REMINDER_SENT', step,\n    parent_message: `Assalamualaikum, a gentle reminder from ${v.school_name || 'the school'}: fee for ${who} is due in 3 days.${open}${pay}\\n${replyLine}` };\n} else if (step === 'due_day') {\n  out = { status: 'REMINDER_SENT', step,\n    parent_message: `Assalamualaikum, fee for ${who} is due today.${open}${pay}\\nIf you have already paid, reply 1 and the office will verify it. ${replyLine}` };\n} else if (step === 'd_plus_3') {\n  out = { status: 'REMINDER_SENT', step,\n    parent_message: `Assalamualaikum, fee for ${who} is now 3 days past the due date.${open}${pay}\\nIf paying in full is difficult right now, reply 2 and the office will look at an installment plan with you. ${replyLine}` };\n} else {\n  out = { status: 'REMINDER_SENT', step, office_call_task:\n      `Fee 10 days overdue for ${who}: office to call the parent, agree a payment date or installment plan, and note the outcome.`,\n    parent_message: `Assalamualaikum, fee for ${who} is now 10 days past the due date and still unpaid.${open}${pay}\\nPlease contact the school office today so we can agree a way forward together. ${replyLine}` };\n}\nreturn [{ json: { voucher_id: v.voucher_id || null, ...out } }];"
+      },
+      "id": "35aa7557-2d35-4d35-8dcf-3b5d0eeeb969",
+      "name": "Reminder Ladder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "10031e79-d4bf-409a-90e4-ac256221a376",
+      "name": "Respond Reminder",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "school-parent-reply",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "773cad75-94af-442d-abcc-9e782743bae4",
+      "name": "Parent Reply Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        560
+      ],
+      "webhookId": "school-parent-reply"
+    },
+    {
+      "parameters": {
+        "jsCode": "const fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nfunction normOptions(raw) {\n  const labels = { jazzcash: 'JazzCash', easypaisa: 'Easypaisa',\n    bank: 'Bank transfer', cash: 'Cash at school office' };\n  const out = [];\n  const push = (type, detail) => {\n    const t = String(type || '').toLowerCase().replace(/[^a-z]/g, '');\n    if (!labels[t] && t !== 'other') return;\n    if (detail === true) detail = '';\n    if (typeof detail !== 'string' && typeof detail !== 'number') return;\n    out.push({ type: t, label: labels[t] || 'Other', detail: String(detail).trim().slice(0, 120) });\n  };\n  if (Array.isArray(raw)) raw.forEach(o => o && push(o.type, o.detail ?? o.label ?? true));\n  else if (raw && typeof raw === 'object')\n    Object.entries(raw).forEach(([k, v]) => { if (v) push(k, v); });\n  return out;\n}\nconst optionsLine = opts => opts.length\n  ? 'Pay by: ' + opts.map(o => o.label + (o.detail ? ' ' + o.detail : '')).join(' | ') + '.'\n  : '';\nconst replyLine = 'Reply 1 if paid, 2 if you need time (installment request), ' +\n  '3 if the amount looks wrong, HUMAN to talk to the school office, or STOP to opt out.';\n// 4) Parent reply: 1 paid / 2 installment / 3 wrong amount / HUMAN / STOP.\n// \"Paid\" NEVER confirms money: office verification task, receipt only after\n// the office records the payment. Dispute pauses reminders. Unclear replies\n// are clarified, never guessed.\nconst b = $input.first().json.body || $input.first().json;\nconst v = b.voucher || {};\nconst reply = String(b.reply || b.message || b.text || '').trim();\nconst balance = isPkr(v.balance_pkr) ? v.balance_pkr\n  : (isPkr(v.total_pkr) ? v.total_pkr : null);\nconst who = `${v.student_name || 'student'}${v.class_name ? ' (' + v.class_name + ')' : ''}`;\nconst claimed = [\n  b.claimed_amount_pkr ? 'claimed ' + fmt(b.claimed_amount_pkr) : '',\n  b.claimed_channel ? 'via ' + String(b.claimed_channel).slice(0, 40) : '',\n].filter(Boolean).join(' ');\nlet out;\nif (/^(stop|unsubscribe)[.! ]*$/i.test(reply)) {\n  out = { status: 'OPTED_OUT', money_confirmed: false, reminders_paused: true,\n    parent_reply: 'You have been unsubscribed from school fee messages. Reply START anytime to opt back in, or contact the school office.' };\n} else if (/^(1|paid|payment done|fee paid|jama kar di|ada kar di)[.! ]*$/i.test(reply) ||\n           /\\b(i have paid|already paid|payment sent|paid via|paid through)\\b/i.test(reply)) {\n  out = { status: 'PAID_CLAIM_PENDING_VERIFICATION', money_confirmed: false,\n    receipt_sent: false,\n    office_alert: `[VERIFY PAYMENT] Parent of ${who} ${v.phone || ''} says fee is paid${claimed ? ' (' + claimed + ')' : ''} on voucher ${v.voucher_id || ''}. Check cash/bank/JazzCash/Easypaisa record, then record the payment in the office system. Receipt goes out only after that.`,\n    parent_reply: 'Shukriya. The school office will verify your payment against its records and send your receipt once it is confirmed. If you paid by JazzCash, Easypaisa or bank, please share the transaction ID here to help the office match it.' };\n} else if (/^(2|installment|instalment|need time|qist|qistain)[.! ]*$/i.test(reply) ||\n           /\\b(installment|instalment|need (more )?time|pay in parts|qist)\\b/i.test(reply)) {\n  const nRaw = Number(b.proposed_installments);\n  const n = Number.isInteger(nRaw) && nRaw >= 2 && nRaw <= 4 ? nRaw : 2;\n  let proposed_split_pkr = null;\n  if (balance !== null && balance > 0) {\n    const each = Math.ceil(balance / n);\n    proposed_split_pkr = Array.from({ length: n }, (_, i) =>\n      i < n - 1 ? each : balance - each * (n - 1));\n  }\n  out = { status: 'INSTALLMENT_REQUESTED', money_confirmed: false,\n    proposed_installments: n, proposed_split_pkr,\n    office_alert: `[INSTALLMENT REQUEST] Parent of ${who} ${v.phone || ''} asked for time on voucher ${v.voucher_id || ''}${balance !== null ? ' (balance ' + fmt(balance) + ')' : ''}. Proposed split for office approval: ${proposed_split_pkr ? proposed_split_pkr.map(fmt).join(' + ') : 'balance missing - office to confirm amount first'}. Nothing is approved until the office agrees dates with the parent.`,\n    parent_reply: `No problem, the school office has your installment request${proposed_split_pkr ? ' (' + proposed_split_pkr.map(fmt).join(' + ') + ')' : ''} and will confirm the plan and dates with you. Please wait for office confirmation before paying the first part.` };\n} else if (/^(3|wrong amount|amount wrong|galat amount)[.! ]*$/i.test(reply) ||\n           /\\b(wrong amount|amount is wrong|incorrect amount|galat)\\b/i.test(reply)) {\n  out = { status: 'DISPUTE_PAUSED', money_confirmed: false, reminders_paused: true, urgent: true,\n    office_alert: `[AMOUNT DISPUTE] Parent of ${who} ${v.phone || ''} says the amount on voucher ${v.voucher_id || ''} is wrong: \"${reply.slice(0, 200)}\". Reminders paused. Office to recheck the voucher lines and reply today.`,\n    parent_reply: 'Sorry about that. Fee reminders are paused while the school office rechecks this voucher, and the office will reply to you today with the corrected breakdown if anything is wrong.' };\n} else if (/\\b(complaint|complain|not happy|unhappy|rude|misbehav|harass|threaten)\\b/i.test(reply)) {\n  out = { status: 'OWNER_ALERT_COMPLAINT', money_confirmed: false, reminders_paused: true, urgent: true,\n    office_alert: `[COMPLAINT] Parent of ${who} ${v.phone || ''} wrote: \"${reply.slice(0, 200)}\" - school owner/principal to contact the parent today. Reminders paused.`,\n    parent_reply: 'Sorry about that. The school owner has been alerted and will contact you directly today. Fee reminders are paused until this is sorted out.' };\n} else if (/^(human|person|call me|office|principal)[.! ]*$/i.test(reply) || reply.toLowerCase().includes('talk to')) {\n  out = { status: 'OFFICE_HANDOFF', money_confirmed: false,\n    office_alert: `[HANDOFF] Parent of ${who} ${v.phone || ''} asked for a person about voucher ${v.voucher_id || ''}.`,\n    parent_reply: 'Sure, the school office will contact you directly. Please share your question here.' };\n} else {\n  out = { status: 'CLARIFY', money_confirmed: false,\n    parent_reply: 'Just so we record this correctly: ' + replyLine,\n    office_note: 'Unclear parent reply, clarification sent (nothing guessed): \"' + reply.slice(0, 120) + '\"' };\n}\nreturn [{ json: { voucher_id: v.voucher_id || null, reply, ...out } }];"
+      },
+      "id": "dca43f5b-1f56-41a4-9b28-d18be1636b27",
+      "name": "Handle Parent Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "1fa5467c-b7bc-4dda-aacf-fc97edaed274",
+      "name": "Respond Parent Reply",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "school-payment",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "03107594-b127-4bb0-bde1-0618a97a2b2d",
+      "name": "Payment Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        800
+      ],
+      "webhookId": "school-payment"
+    },
+    {
+      "parameters": {
+        "jsCode": "const fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nfunction normOptions(raw) {\n  const labels = { jazzcash: 'JazzCash', easypaisa: 'Easypaisa',\n    bank: 'Bank transfer', cash: 'Cash at school office' };\n  const out = [];\n  const push = (type, detail) => {\n    const t = String(type || '').toLowerCase().replace(/[^a-z]/g, '');\n    if (!labels[t] && t !== 'other') return;\n    if (detail === true) detail = '';\n    if (typeof detail !== 'string' && typeof detail !== 'number') return;\n    out.push({ type: t, label: labels[t] || 'Other', detail: String(detail).trim().slice(0, 120) });\n  };\n  if (Array.isArray(raw)) raw.forEach(o => o && push(o.type, o.detail ?? o.label ?? true));\n  else if (raw && typeof raw === 'object')\n    Object.entries(raw).forEach(([k, v]) => { if (v) push(k, v); });\n  return out;\n}\nconst optionsLine = opts => opts.length\n  ? 'Pay by: ' + opts.map(o => o.label + (o.detail ? ' ' + o.detail : '')).join(' | ') + '.'\n  : '';\nconst replyLine = 'Reply 1 if paid, 2 if you need time (installment request), ' +\n  '3 if the amount looks wrong, HUMAN to talk to the school office, or STOP to opt out.';\n// 5) Payment recorded by the OFFICE only (after verifying cash / bank /\n// JazzCash / Easypaisa). Full or partial; receipt with balance left goes\n// out only from here. Arrears carry forward automatically. Late fine only\n// if the school configured it and the office did not waive it.\nconst b = $input.first().json.body || $input.first().json;\nconst v = b.voucher || {};\nconst amount = isPkr(b.amount_pkr) && b.amount_pkr > 0 ? b.amount_pkr : null;\nconst balance_before = isPkr(v.balance_pkr) ? v.balance_pkr\n  : (isPkr(v.total_pkr) ? v.total_pkr : null);\nconst channels = { jazzcash: 'JazzCash', easypaisa: 'Easypaisa',\n  bank: 'Bank transfer', cash: 'Cash at school office', other: 'Other' };\nconst channel = channels[String(b.channel || '').toLowerCase().replace(/[^a-z]/g, '')] || null;\nconst fine_configured = v.late_fine_configured === true;\nconst fine_waived = b.fine_waived === true || v.fine_waived === true;\nconst fine_already = v.fine_already_applied === true;\nlet out;\nif (b.recorded_by_office !== true) {\n  out = { status: 'PAYMENT_NOT_RECORDED', money_confirmed: false, receipt_sent: false,\n    office_alert: `[PAYMENT HELD] Payment for voucher ${v.voucher_id || ''} was not recorded by the office, so nothing was confirmed and no receipt was sent. Office to verify and record it.` };\n} else if (amount === null) {\n  out = { status: 'PAYMENT_NOT_RECORDED', money_confirmed: false, receipt_sent: false,\n    office_alert: `[PAYMENT HELD] Voucher ${v.voucher_id || ''}: received amount missing or invalid. Record the exact amount received - nothing was guessed.` };\n} else if (balance_before === null) {\n  out = { status: 'PAYMENT_NOT_RECORDED', money_confirmed: false, receipt_sent: false,\n    office_alert: `[PAYMENT HELD] Voucher ${v.voucher_id || ''}: balance on record is missing, so the receipt cannot be issued. Office to fix the voucher record first.` };\n} else if (!channel) {\n  out = { status: 'PAYMENT_NOT_RECORDED', money_confirmed: false, receipt_sent: false,\n    office_alert: `[PAYMENT HELD] Voucher ${v.voucher_id || ''}: payment channel missing (jazzcash, easypaisa, bank, cash). Record the channel for reconciliation.` };\n} else if (fine_configured && !fine_waived && !fine_already &&\n           !(isPkr(v.late_fine_pkr) && v.late_fine_pkr > 0)) {\n  out = { status: 'PAYMENT_NOT_RECORDED', money_confirmed: false, receipt_sent: false,\n    office_alert: `[PAYMENT HELD] Voucher ${v.voucher_id || ''}: late fine is switched on but the school fine amount is missing. Office to set the fine or waive it - no fine was guessed.` };\n} else {\n  const fine_applied_pkr = (fine_configured && !fine_waived && !fine_already)\n    ? v.late_fine_pkr : 0;\n  const due_pkr = balance_before + fine_applied_pkr;\n  const balance_after_pkr = Math.max(0, due_pkr - amount);\n  const credit_pkr = Math.max(0, amount - due_pkr);\n  const paid_full = balance_after_pkr === 0;\n  const receipt_id = String(b.receipt_id || ('RCPT-' + Date.now().toString(36).toUpperCase()));\n  const fine_note = fine_applied_pkr > 0\n    ? ` Late fine ${fmt(fine_applied_pkr)} (as set by the school) is included.`\n    : (fine_configured && fine_waived ? ' The late fine was waived by the school office.' : '');\n  const opted = v.opted_out === true || v.status === 'OPTED_OUT' || v.status === 'opted_out';\n  out = { status: paid_full ? 'PAID_IN_FULL' : 'PARTIAL_PAYMENT_RECORDED',\n    money_confirmed: true, receipt_sent: !opted, receipt_id,\n    amount_pkr: amount, channel, balance_before_pkr: balance_before,\n    fine_applied_pkr, fine_waived: fine_configured && fine_waived,\n    balance_after_pkr, arrears_carry_forward_pkr: balance_after_pkr, credit_pkr,\n    parent_message: opted ? null :\n      `Receipt ${receipt_id}: ${v.school_name || 'School'} received ${fmt(amount)} by ${channel} for ${v.student_name || 'student'}${v.class_name ? ' (' + v.class_name + ')' : ''}.${fine_note} ${paid_full\n        ? 'Fee is paid in full. Shukriya.' + (credit_pkr ? ` Extra ${fmt(credit_pkr)} will be adjusted in the next voucher.` : '')\n        : 'Balance left: ' + fmt(balance_after_pkr) + '. This balance will carry forward to the next voucher if it is not paid before then.'}`,\n    office_note: `Payment recorded on ${v.voucher_id || ''}: ${fmt(amount)} by ${channel}, receipt ${receipt_id}, balance left ${fmt(balance_after_pkr)}${credit_pkr ? ', credit ' + fmt(credit_pkr) : ''}${opted ? '. Parent opted out, receipt message not sent.' : ''}` };\n}\nreturn [{ json: { voucher_id: v.voucher_id || null, ...out } }];"
+      },
+      "id": "a86b4c4c-5c79-4254-9fb9-4a897cc5f801",
+      "name": "Record Payment + Receipt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        800
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "bec0e208-5865-4e9e-873c-6137113a0435",
+      "name": "Respond Payment",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        800
+      ]
+    }
+  ],
+  "connections": {
+    "Voucher Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Voucher",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Voucher": {
+      "main": [
+        [
+          {
+            "node": "Valid Voucher?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Voucher?": {
+      "main": [
+        [
+          {
+            "node": "Send Voucher",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Hold Voucher",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Voucher": {
+      "main": [
+        [
+          {
+            "node": "Respond Voucher",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hold Voucher": {
+      "main": [
+        [
+          {
+            "node": "Respond Held",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reminder Webhook": {
+      "main": [
+        [
+          {
+            "node": "Reminder Ladder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reminder Ladder": {
+      "main": [
+        [
+          {
+            "node": "Respond Reminder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parent Reply Webhook": {
+      "main": [
+        [
+          {
+            "node": "Handle Parent Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handle Parent Reply": {
+      "main": [
+        [
+          {
+            "node": "Respond Parent Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Payment Webhook": {
+      "main": [
+        [
+          {
+            "node": "Record Payment + Receipt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Payment + Receipt": {
+      "main": [
+        [
+          {
+            "node": "Respond Payment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
