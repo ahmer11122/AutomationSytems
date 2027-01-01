@@ -1,0 +1,13 @@
+{
+  "name": "house-cleaning-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Owner dashboard for the House Cleaning Revenue Recovery automation (Ahmer Ali — ). Zero dependencies: Node 24 node:sqlite + http.",
+  "scripts": {
+    "start": "node server.js",
+    "seed": "node seed.js",
+    "seed:reset": "node seed.js --reset",
+    "test": "node test.js"
+  },
+  "engines": { "node": ">=22.5" }
+}

@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>House Cleaning — Ahmer Ali</title>
+<style>
+:root{--bg:#fbfbfa;--surface:#fff;--text:#1a2b1f;--dim:#6b7568;--border:#e7eae3;
+--accent:#7fae00;--accent-soft:#f0f6df;--ink:#15301d;--lime:#c8f53a;--red:#b3261e;--amber:#9a6200;
+--ease-out:cubic-bezier(.23,1,.32,1)}
+*{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;
+background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased}
+.tnum{font-variant-numeric:tabular-nums}
+button{font:inherit;cursor:pointer;min-height:2.25rem}
+.btn{transition:background-color 150ms ease,color 150ms ease,border-color 150ms ease,transform 160ms var(--ease-out)}
+.btn:active{transform:scale(.97)}
+.app{display:flex;min-height:100dvh;width:100%}
+aside{width:232px;flex-shrink:0;border-right:1px solid var(--border);background:var(--surface);
+padding:18px 14px;display:flex;flex-direction:column;gap:4px;transition:width 200ms var(--ease-out)}
+aside.closed{width:64px}aside.closed .lbl,aside.closed .brand-text{display:none}
+.brand{display:flex;align-items:center;gap:10px;padding:2px 8px 16px}
+.brand b{font-size:15px;letter-spacing:-.01em;display:block}
+.brand span{font-size:12px;color:var(--dim)}
+nav{display:flex;flex-direction:column;gap:2px}
+nav button{display:flex;align-items:center;gap:10px;border:0;background:none;text-align:left;
+padding:9px 10px;border-radius:8px;font-size:14px;font-weight:500;color:#33463a}
+nav button:hover{background:#f4f7ec}nav button.on{background:var(--accent-soft);color:var(--ink);font-weight:600}
+nav .count{margin-left:auto;font-size:12px;color:var(--dim)}
+.collapse{margin-top:auto;border:0;background:none;color:var(--dim);text-align:left;padding:9px 10px;font-size:13px;border-radius:8px}
+.collapse:hover{background:#f4f7ec}
+main{flex:1;min-width:0;padding:22px 28px 40px}
+.top{display:flex;align-items:center;gap:12px;margin-bottom:20px}
+.top h1{font-size:20px;letter-spacing:-.02em;margin:0}
+.top .live{margin-left:auto;font-size:12px;font-weight:600;color:var(--accent)}
+.burger{display:none;border:1px solid var(--border);background:var(--surface);border-radius:8px;width:38px;padding:0;font-size:17px}
+.stats{display:grid;grid-template-columns:repeat(6,1fr);border-top:1px solid var(--border);
+border-bottom:1px solid var(--border);margin-bottom:26px}
+.stat{padding:14px 16px 14px 0}.stat+.stat{border-left:1px solid var(--border);padding-left:16px}
+.stat b{font-size:24px;font-weight:650;letter-spacing:-.02em;display:block}
+.stat span{font-size:12px;color:var(--dim)}
+.stat.alert b{color:var(--amber)}.stat.urgent b{color:var(--red)}
+h2{font-size:15px;font-weight:600;letter-spacing:-.01em;margin:0 0 6px}
+.row{display:flex;align-items:center;gap:14px;padding:13px 0;border-top:1px solid var(--border)}
+.row:first-of-type{border-top:0}
+.avatar{width:36px;height:36px;flex-shrink:0;border-radius:50%;background:#eef3e2;color:#46601f;
+display:grid;place-items:center;font-weight:600;font-size:13px}
+.grow{flex:1;min-width:0}.grow b{font-size:14px;font-weight:600}
+.sub{font-size:13px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.status{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:500;color:#33463a;white-space:nowrap}
+.dot{width:6px;height:6px;border-radius:99px;flex-shrink:0}
+.amount{font-size:14px;font-weight:600;text-align:right;white-space:nowrap}
+.risk{width:84px;flex-shrink:0}.risk .top-line{display:flex;justify-content:space-between;font-size:12px}
+.risk .bar{margin-top:4px;height:3px;border-radius:99px;background:#ecefe7;overflow:hidden}
+.risk .fill{height:100%;border-radius:99px;transition:width 240ms var(--ease-out)}
+.actions{display:flex;gap:6px;flex-wrap:wrap}
+.act{border:1px solid #e0e4da;background:var(--surface);border-radius:8px;padding:6px 12px;
+font-size:13px;font-weight:500;color:#33463a}
+.act:hover{border-color:#c9d4ba;background:#f7faf0}
+.act.primary{background:var(--ink);border-color:var(--ink);color:#fff}
+.act.primary:hover{background:#1e4229}
+.chart{margin:8px 0 30px;max-width:720px}
+.bar-row{display:grid;grid-template-columns:170px 1fr 32px;gap:12px;align-items:center;padding:5px 0;font-size:13px}
+.bar-row .track{height:14px;background:#f0f2ea;border-radius:4px;overflow:hidden}
+.bar-row .fill{height:100%;background:var(--accent);border-radius:4px;transition:width 240ms var(--ease-out)}
+.bar-row .n{text-align:right;color:var(--dim)}
+.empty{color:var(--dim);font-size:14px;padding:18px 0}
+.evt{display:flex;gap:14px;padding:10px 0;border-top:1px solid var(--border);font-size:13px}
+.evt:first-of-type{border-top:0}.evt time{color:var(--dim);white-space:nowrap}
+.task-urgent b{color:var(--red)}
+section.view{display:none}section.view.on{display:block;animation:fade 200ms var(--ease-out) both}
+@keyframes fade{from{opacity:0}}
+@media(prefers-reduced-motion:reduce){.btn:active{transform:none}section.view.on{animation:none}}
+@media(max-width:1100px){.stats{grid-template-columns:repeat(3,1fr)}
+.stat:nth-child(4){border-left:0;padding-left:0}.stat{border-top:1px solid var(--border)}
+.stat:nth-child(-n+3){border-top:0}}
+@media(max-width:760px){
+aside{position:fixed;inset:0 auto 0 0;z-index:60;transform:translateX(-100%);transition:transform 240ms var(--ease-out)}
+aside.open{transform:none;box-shadow:0 0 40px rgba(0,0,0,.18)}
+aside.closed{width:232px}aside.closed .lbl,aside.closed .brand-text{display:block}
+.burger{display:block}main{padding:16px 16px 32px}
+.stats{grid-template-columns:repeat(2,1fr)}
+.stat{border-top:1px solid var(--border);padding-left:0}
+.stat:nth-child(odd){border-left:0;padding-left:0}
+.stat:nth-child(even){border-left:1px solid var(--border);padding-left:14px}
+.stat:nth-child(-n+2){border-top:0}
+.row{display:grid;grid-template-columns:36px 1fr auto;column-gap:12px;row-gap:8px}
+.row .avatar{grid-row:1}.row .grow{grid-column:2}.row .amount{grid-column:3;grid-row:1}
+.row .status{grid-column:2;grid-row:2}.row .actions{grid-row:3}
+.row .actions{grid-column:2/4}.row .actions .act{flex:1}
+.sub{white-space:normal}.bar-row{grid-template-columns:120px 1fr 28px}}
+
+.tag{font-size:11px;font-weight:600;color:var(--dim);border:1px solid var(--border);
+border-radius:99px;padding:1px 7px;vertical-align:1px}
+.when{font-size:13px;font-weight:600;text-align:right;white-space:nowrap}
+.when span{display:block;font-size:12px;font-weight:400;color:var(--dim)}
+@media(max-width:760px){.row .when{grid-column:3;grid-row:1}}
+.pri{font-size:11px;font-weight:700;border-radius:99px;padding:1px 7px;vertical-align:1px}
+.pri.HOT{background:#fdf0e2;color:#9a6200}.pri.OWNER{background:#fdecea;color:var(--red)}
+.pri.WARM{background:#f0f2ea;color:#5b6656}
+.top{flex-wrap:wrap}
+</style></head><body>
+<div class="app">
+<aside id="side">
+  <div class="brand">
+    <div class="brand-text"><b>Ahmer Ali</b><span>House cleaning</span></div>
+  </div>
+  <nav id="nav"></nav>
+  <button class="collapse btn" id="collapse" aria-label="Collapse sidebar">‹ <span class="lbl">Collapse</span></button>
+</aside>
+<main>
+  <div class="top">
+    <button class="burger btn" id="burger" aria-label="Open menu">☰</button>
+    <h1 id="title">Overview</h1>
+    <button class="act btn" id="simulate">Simulate missed call</button>
+    <span class="live">● Live</span>
+  </div>
+  <section class="view on" id="view-overview">
+    <div class="stats" id="stats"></div>
+    <h2>Leads by status</h2>
+    <div class="chart" id="chart"></div>
+    <h2>Needs attention</h2>
+    <div id="attention"></div>
+  </section>
+  <section class="view" id="view-leads"><h2>All leads</h2><div id="leads"></div></section>
+  <section class="view" id="view-jobs">
+    <h2>Booked and completed</h2><div id="jobs"></div>
+    <h2 style="margin-top:28px">Follow-ups due</h2><div id="followups"></div>
+    <h2 style="margin-top:28px">Reviews</h2><div id="reviews"></div>
+  </section>
+  <section class="view" id="view-activity"><h2>Activity</h2><div id="activity"></div></section>
+</main>
+</div>
+<script>
+const LABEL={new:'New',quoted:'Quoted',booked:'Booked',completed:'Completed',lost:'Lost',opted_out:'Opted out'};
+const DOT={new:'#c07f00',quoted:'#7fae00',booked:'#4c9455',completed:'#15301d',lost:'#b6bcb0',opted_out:'#b6bcb0'};
+const SOURCE={missed_call:'Missed call',form:'Form',whatsapp:'WhatsApp',google:'Google'};
+const FREQ={weekly:'Weekly',biweekly:'Fortnightly',monthly:'Monthly',one_time:'One-time'};
+const NEXT={new:[['booked','Book'],['lost','Lost']],quoted:[['booked','Book'],['lost','Lost']],
+booked:[['completed','Complete']]};
+const VIEWS=[['overview','Overview'],['leads','Leads'],['jobs','Jobs'],['activity','Activity']];
+let view='overview', data={leads:[],stats:{},chart:{by_status:[]},followups:[],reviews:[],events:[]};
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const initials=n=>(n||'?').trim().split(/\s+/).slice(0,2).map(w=>w[0]||'').join('').toUpperCase()||'?';
+const tag=l=>l.is_sample?' <span class="tag">Sample</span>':'';
+function leadRow(l){
+ const home=l.bedrooms?`${l.bedrooms} bed / ${l.bathrooms||'?'} bath`:'No home details yet';
+ return `<div class="row"><span class="avatar">${esc(initials(l.name))}</span>
+  <div class="grow"><b>${esc(l.name)}</b>${tag(l)} <span class="pri ${esc(l.priority)}">${esc(l.priority)}</span>
+   <div class="sub">${esc(SOURCE[l.source]||l.source)} · ${home}${l.frequency?' · '+esc(FREQ[l.frequency]||l.frequency):''}${l.area?' · '+esc(l.area):''}</div>
+   <div class="sub">${esc(l.message||'')} · ${esc(l.phone)}</div></div>
+  <span class="status"><span class="dot" style="background:${DOT[l.status]||'#7fae00'}"></span>${esc(LABEL[l.status]||l.status)}</span>
+  <span class="amount tnum">${l.quote_amount?'A$'+Number(l.quote_amount).toLocaleString('en-US'):''}</span>
+  ${NEXT[l.status]?`<span class="actions">${NEXT[l.status].map(([s,t],i)=>
+    `<button class="act btn ${i===0?'primary':''}" onclick="move(${l.id},'${s}')">${t}</button>`).join('')}</span>`:''}
+ </div>`;}
+async function move(id,status){const r=await fetch('/api/leads/'+id,
+ {method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({status})});
+ if(!r.ok)alert((await r.json()).error||'Could not update lead');load();}
+async function doneFollow(id){await fetch('/api/followups/'+id+'/complete',{method:'POST'});load();}
+function render(){
+ const s=data.stats, jobs=data.leads.filter(l=>['booked','completed'].includes(l.status));
+ document.getElementById('nav').innerHTML=VIEWS.map(([v,l])=>
+  `<button class="btn ${view===v?'on':''}" onclick="go('${v}')"><span class="lbl">${l}</span>${
+   v==='leads'?`<span class="count tnum">${data.leads.length}</span>`:''}${
+   v==='jobs'&&jobs.length?`<span class="count tnum">${jobs.length}</span>`:''}</button>`).join('');
+ document.getElementById('title').textContent=VIEWS.find(([v])=>v===view)[1];
+ VIEWS.forEach(([v])=>document.getElementById('view-'+v).classList.toggle('on',view===v));
+ document.getElementById('stats').innerHTML=`
+  <div class="stat"><b class="tnum">${s.leads_total??0}</b><span>Leads</span></div>
+  <div class="stat ${s.hot?'alert':''}"><b class="tnum">${s.hot??0}</b><span>HOT — reply now</span></div>
+  <div class="stat ${s.owner_alerts?'urgent':''}"><b class="tnum">${s.owner_alerts??0}</b><span>Owner alerts</span></div>
+  <div class="stat"><b class="tnum">A$${Number(s.pipeline_value||0).toLocaleString('en-US')}</b><span>Open quotes</span></div>
+  <div class="stat"><b class="tnum">${s.followups_due??0}</b><span>Follow-ups due</span></div>
+  <div class="stat"><b class="tnum">${s.avg_rating??'—'}</b><span>Average rating</span></div>`;
+ const stages=(data.chart.by_status||[]).slice().sort((a,b)=>b.leads-a.leads),
+  max=Math.max(1,...stages.map(x=>x.leads));
+ document.getElementById('chart').innerHTML=stages.length?stages.map(x=>
+  `<div class="bar-row"><span>${esc(LABEL[x.status]||x.status)}</span>
+   <span class="track"><span class="fill" style="display:block;width:${Math.round(x.leads/max*100)}%"></span></span>
+   <span class="n tnum">${x.leads}</span></div>`).join(''):'<p class="empty">No leads yet.</p>';
+ const attn=data.leads.filter(l=>['new','quoted'].includes(l.status)&&['HOT','OWNER'].includes(l.priority));
+ document.getElementById('attention').innerHTML=attn.length?attn.map(leadRow).join('')
+  :'<p class="empty">Nothing needs attention. HOT and owner leads appear here.</p>';
+ document.getElementById('leads').innerHTML=data.leads.length?data.leads.map(leadRow).join('')
+  :'<p class="empty">No leads yet. New enquiries appear here automatically.</p>';
+ document.getElementById('jobs').innerHTML=jobs.length?jobs.map(leadRow).join('')
+  :'<p class="empty">No booked jobs yet.</p>';
+ const STEP={day1:'Day 1 check-in',day3:'Day 3 check-in',day7:'Day 7 last check',
+ review:'Review request',recurring_offer:'Recurring plan offer'};
+ document.getElementById('followups').innerHTML=data.followups.length?data.followups.map(f=>
+  `<div class="row"><span class="avatar">${esc(initials(f.customer))}</span>
+   <div class="grow"><b>${esc(f.customer)}</b><div class="sub">${esc(STEP[f.step]||f.step)} · due ${esc(String(f.due_at).slice(0,16))} · ${esc(f.phone)}</div></div>
+   <span class="status">${esc(f.urgency.replace('_',' '))}</span>
+   <span class="actions"><button class="act btn" onclick="doneFollow(${f.id})">Done</button></span></div>`).join('')
+  :'<p class="empty">No follow-ups due.</p>';
+ document.getElementById('reviews').innerHTML=data.reviews.length?data.reviews.map(r=>
+  `<div class="row"><span class="avatar">${esc(initials(r.customer))}</span>
+   <div class="grow"><b>${esc(r.customer)}</b><div class="sub">${esc(r.text||'Review requested — waiting for reply')}</div></div>
+   <span class="amount tnum">${r.rating?'★ '+r.rating:''}</span></div>`).join('')
+  :'<p class="empty">No reviews yet.</p>';
+ document.getElementById('activity').innerHTML=data.events.length?data.events.map(e=>
+  `<div class="evt"><time>${esc(new Date(e.created_at.replace(' ','T')+'Z').toLocaleString('en-GB',{timeZone:'Asia/Karachi',day:'numeric',month:'short',hour:'numeric',minute:'2-digit'}))}</time>
+   <span><b>${esc(e.customer||'Lead')}</b> · ${esc(String(e.detail||e.type).replace(/_/g,' '))}</span></div>`).join('')
+  :'<p class="empty">No activity yet.</p>';
+}
+function go(v){view=v;document.getElementById('side').classList.remove('open');render();}
+document.getElementById('burger').onclick=()=>document.getElementById('side').classList.toggle('open');
+document.getElementById('collapse').onclick=()=>document.getElementById('side').classList.toggle('closed');
+document.getElementById('simulate').onclick=async()=>{
+ await fetch('/api/intake',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({source:'missed_call',name:'Sample Caller',phone:'+61 400 555 010',
+   bedrooms:3,bathrooms:2,frequency:'biweekly',area:'Richmond',is_sample:1,
+   message:'Missed call — fortnightly clean, 3 bed 2 bath'})});
+ view='leads';load();};
+async function load(){
+ const [l,s,c,f,r,e]=await Promise.all(['/api/leads','/api/stats','/api/chart','/api/followups','/api/reviews','/api/events']
+  .map(u=>fetch(u).then(x=>x.json())));
+ data={leads:l.leads,stats:s,chart:c,followups:f.followups,reviews:r.reviews,events:e.events};render();}
+load();setInterval(load,5000);
+</script></body></html>

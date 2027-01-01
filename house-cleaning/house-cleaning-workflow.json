@@ -1,0 +1,318 @@
+{
+  "name": "House Cleaning Revenue Recovery - Ahmer Ali",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "cleaning-lead-intake",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "c1",
+      "name": "Lead Intake Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 1) Normalize every lead source (missed call / website form / WhatsApp / Google) into ONE shape\nconst b = $input.first().json.body || $input.first().json;\nconst rawPhone = String(b.phone || b.from || b.caller || '');\nlet phone = rawPhone.replace(/[^0-9+]/g, '');\nif (phone.startsWith('00')) phone = '+' + phone.slice(2);\nconst msg = String(b.message || b.text || '').trim();\nconst optOut = /^(stop|unsubscribe|band karo|mat bhejo)[.! ]*$/i.test(msg); // exact STOP only: 'stop by tomorrow' is a customer, not opt-out\nreturn [{ json: {\n  lead_id: 'CLN-' + Date.now().toString(36).toUpperCase(),\n  source: b.source || 'unknown',           // missed_call | form | whatsapp | google\n  name: String(b.name || 'Customer').trim().slice(0, 60) || 'Customer',\n  phone, phone_valid: /^\\+?\\d{10,15}$/.test(phone),\n  message: msg, opt_out: optOut,\n  bedrooms: Math.min(10, Math.max(0, parseInt(String(b.bedrooms ?? '').replace(/[^0-9]/g, ''), 10) || 0)),\n  bathrooms: Math.min(8, Math.max(0, parseInt(String(b.bathrooms ?? '').replace(/[^0-9]/g, ''), 10) || 0)),\n  frequency: (() => { const f = String(b.frequency || 'one_time').toLowerCase().replace(/[ -]/g, '_');\n    if (['weekly','every_week','har_haftay'].includes(f)) return 'weekly';\n    if (['biweekly','fortnightly','every_2_weeks','bi_weekly'].includes(f)) return 'biweekly';\n    if (['monthly','every_month'].includes(f)) return 'monthly';\n    return 'one_time'; })(), // whitelist: unknown frequency never inflates score or discount\n  area: b.area || '', preferred_time: b.preferred_time || '',\n  received_at: new Date().toISOString(),\n  dedupe_key: phone + '|' + (b.source || '') + '|' + new Date().toISOString().slice(0,10)\n}}];"
+      },
+      "id": "c2",
+      "name": "Normalize Lead",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.phone_valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            },
+            {
+              "leftValue": "={{ $json.opt_out }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "false"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "c3",
+      "name": "Valid Phone + Not Opted Out?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        680,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 2) Intent + urgency. Rule layer first (free, instant); AI layer can be added later for free-text.\nconst j = $input.first().json;\nconst m = (j.message || '').toLowerCase();\nlet intent = 'quote';\nif (/(reschedule|time change|kal nahi|postpone)/.test(m)) intent = 'reschedule';\nelse if (/(complaint|ganda|missed spot|not happy|refund|disappointed|not cleaned|not clean|dirty|poor job|bad job|unhappy|terrible|worst|never again|still dirty|not done properly)/.test(m)) intent = 'complaint';\nelse if (/(weekly|har haftay|regular|recurring|monthly plan)/.test(m)) intent = 'recurring';\nelse if (/(price|quote|rate|kitna|charge|cost)/.test(m)) intent = 'quote';\nconst urgent = /(today|aaj|urgent|asap|kal subah|tomorrow morning)/.test(m);\nlet score = 40;\nif (j.source === 'missed_call') score += 25;      // they called = high intent\nif (j.bedrooms > 0) score += 15;                  // gave home details\nif (j.frequency !== 'one_time') score += 15;      // recurring = annual value\nif (urgent) score += 5;\nreturn [{ json: { ...j, intent, urgent, lead_score: Math.min(score, 100),\n  priority: intent === 'complaint' ? 'OWNER - complaint, call now' : score >= 75 ? 'HOT - reply in 5 min' : score >= 55 ? 'WARM - reply in 1 hour' : 'NORMAL' } }];"
+      },
+      "id": "c4",
+      "name": "Classify Intent + Score",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 3) Instant quote estimate. AUSTRALIA market rate card (AUD), researched 2026-12-30:\n// 3 bed/2 bath regular clean A$175-365/visit (HIREtrades 2026, Sydney/Melbourne/Brisbane price lists),\n// fortnightly typical A$189, one-off median A$217 (Simply Maid market check, Oct 2026).\n// Formula anchored to that: 3bed/2bath one-time = A$210, fortnightly = A$189. Client's own rates replace this at go-live.\nconst j = $input.first().json;\nconst RATES = { base: 70, per_bedroom: 30, per_bathroom: 25, currency: 'AUD', country: 'Australia',\n  frequency_discount: { weekly: 0.15, biweekly: 0.10, monthly: 0.05, one_time: 0 } };\nlet estimate = null;\nif (j.bedrooms > 0 && j.bathrooms > 0) {\n  const subtotal = RATES.base + j.bedrooms * RATES.per_bedroom + j.bathrooms * RATES.per_bathroom;\n  const disc = RATES.frequency_discount[j.frequency] ?? 0;\n  estimate = { amount: Math.round(subtotal * (1 - disc)), currency: RATES.currency, country: RATES.country, rate_basis: 'Australia market average, researched 2026-12-30 (HIREtrades/Simply Maid 2026)',\n    note: 'Estimate only. Final price confirmed after home details / walkthrough.' };\n}\nconst missing = [];\nif (!j.bedrooms) missing.push('bedrooms');\nif (!j.bathrooms) missing.push('bathrooms');\nif (!j.area) missing.push('area/address');\nif (!j.preferred_time) missing.push('preferred day/time');\nreturn [{ json: { ...j, quote_estimate: estimate, missing_details: missing } }];"
+      },
+      "id": "c5",
+      "name": "Instant Quote Estimate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 4) Instant reply (SMS / WhatsApp) + owner alert + follow-up plan. Stop-on-reply is enforced by CRM status.\nconst j = $input.first().json;\nlet text;\nif (j.opt_out) text = 'You are unsubscribed. No more messages from us. Reply START to rejoin.';\nelse if (j.intent === 'reschedule') text = `Hi ${j.name}, no problem - your reschedule request is noted. The owner will confirm a new time with you shortly. Case: ${j.lead_id}`;\nelse if (j.intent === 'complaint') text = `Hi ${j.name}, we are sorry for the trouble. The owner has been alerted right now and will call you personally. Your case number: ${j.lead_id}`;\nelse if (j.quote_estimate) { const ask = j.missing_details.length ? ` To lock in your slot, just send us your ${j.missing_details.join(' and ')}.` : ' We will confirm your slot shortly.';\n  text = `Hi ${j.name}, thanks for contacting us! Your ${j.bedrooms} bed / ${j.bathrooms} bath home estimate is ${j.quote_estimate.currency} ${j.quote_estimate.amount} (${j.frequency}).` + ask; }\nelse text = `Hi ${j.name}, thanks for getting in touch! For an instant quote, just send: how many bedrooms, how many bathrooms, your area, and which day you would like the clean. We will reply with your estimate right away.`;\nconst followups = (j.opt_out || j.intent === 'complaint' || j.intent === 'reschedule') ? [] : [ // no sales follow-up on a complaint/reschedule\n  { day: 1, type: 'quote_check', text: 'Hi, did you get a chance to look at your cleaning quote? Any questions, just ask here.' },\n  { day: 3, type: 'slot_hold',   text: 'We still have a few cleaning slots left in your area this week. Would you like us to hold one for you?' },\n  { day: 7, type: 'last_check',  text: 'Last check from our side. If you would still like a clean, just reply YES and we will confirm a time.' }\n];\nreturn [{ json: { ...j, instant_reply: text, followup_plan: followups,\n  owner_alert: `[${j.priority}] ${j.intent} lead ${j.lead_id} from ${j.source}, score ${j.lead_score}, phone ${j.phone}` } }];"
+      },
+      "id": "c6",
+      "name": "Build Reply + Follow-up Plan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1340,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "c7",
+      "name": "Respond Instant Reply",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1560,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "name": "status",
+              "value": "SKIPPED_INVALID_OR_OPTOUT",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "c8",
+      "name": "Log Invalid / Opt-out",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        900,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "c12",
+      "name": "Respond Skipped",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1120,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "cleaning-job-completed",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "c9",
+      "name": "Job Completed Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Job completed -> same-day review request (no incentive, Google policy safe) + recurring offer\nconst b = $input.first().json.body || $input.first().json;\nconst name = b.name || 'Customer';\nconst reviewLink = String(b.google_review_link || '').trim();\nconst linkReady = /^https?:\\/\\//.test(reviewLink);\nreturn [{ json: {\n  lead_id: b.lead_id || '', phone: b.phone || '', status: 'JOB_COMPLETED',\n  needs_setup: linkReady ? [] : ['google_review_link missing - review request NOT sent, placeholder never goes to a customer'],\n  review_request: linkReady ? `Hi ${name}, how was your clean today? If you are happy with it, a short Google review would mean a lot to our small team: ${reviewLink}` : null,\n  recurring_offer: `Hi ${name}, on a weekly or fortnightly plan you save on every visit and get the same trusted cleaner each time. Shall we send the plan details?`,\n  send_after_hours: 4\n}}];"
+      },
+      "id": "c10",
+      "name": "Review + Recurring Offer",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "c11",
+      "name": "Respond Job Completed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        680,
+        640
+      ]
+    }
+  ],
+  "connections": {
+    "Lead Intake Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Lead": {
+      "main": [
+        [
+          {
+            "node": "Valid Phone + Not Opted Out?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Phone + Not Opted Out?": {
+      "main": [
+        [
+          {
+            "node": "Classify Intent + Score",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Invalid / Opt-out",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Intent + Score": {
+      "main": [
+        [
+          {
+            "node": "Instant Quote Estimate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Instant Quote Estimate": {
+      "main": [
+        [
+          {
+            "node": "Build Reply + Follow-up Plan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Reply + Follow-up Plan": {
+      "main": [
+        [
+          {
+            "node": "Respond Instant Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Invalid / Opt-out": {
+      "main": [
+        [
+          {
+            "node": "Respond Skipped",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Job Completed Webhook": {
+      "main": [
+        [
+          {
+            "node": "Review + Recurring Offer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Review + Recurring Offer": {
+      "main": [
+        [
+          {
+            "node": "Respond Job Completed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
