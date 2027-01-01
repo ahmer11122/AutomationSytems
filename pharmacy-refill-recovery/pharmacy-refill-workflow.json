@@ -1,0 +1,393 @@
+{
+  "name": "Pharmacy Refill Recovery (Ahmer Ali)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "pharmacy-enrol",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "d11a0398-9eb6-4860-bab2-ac63243e5faa",
+      "name": "Enrol Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "pharmacy-enrol"
+    },
+    {
+      "parameters": {
+        "jsCode": "const fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nfunction parseDate(s) {\n  const v = String(s || '').trim();\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(v)) return null;\n  const d = new Date(v + 'T00:00:00Z');\n  return (!Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v) ? v : null;\n}\nfunction addDays(dateStr, days) {\n  const d = new Date(dateStr + 'T00:00:00Z');\n  d.setUTCDate(d.getUTCDate() + days);\n  return d.toISOString().slice(0, 10);\n}\nconst todayUtc = () => new Date().toISOString().slice(0, 10);\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nconst replyLine = 'Reply 1 to reorder for pickup, 2 to reorder for delivery, ' +\n  '3 if not now, HUMAN to talk to the pharmacist, or STOP to opt out.';\nconst amountLine = amt => (isPkr(amt) && amt > 0)\n  ? ' Refill amount set by the pharmacy: ' + fmt(amt) + '.' : '';\n// 1) Enrolment intake. The pharmacy sends: patient first name, PK phone,\n// course length in days, last fill date, written consent flag, optional\n// refill amount (only if the pharmacy sets it), pickup/delivery\n// preference, and whether a prescription is on file / required.\n// No medicine name, condition or dosage is accepted into any message.\nconst b = $input.first().json.body || $input.first().json;\nconst msg = String(b.message || b.text || '').trim();\nconst opt_out = /^(stop|unsubscribe)[.! ]*$/i.test(msg);\nconst { phone, valid: phone_valid } = normPhone(b.patient_phone || b.phone || b.from);\nconst patient_first_name = firstName(b.patient_first_name || b.first_name || b.patient_name);\nconst pharmacy_name = String(b.pharmacy_name || 'Your pharmacy').trim().slice(0, 80) || 'Your pharmacy';\nconst course_days = (Number.isInteger(b.course_days) && b.course_days >= 1 && b.course_days <= 365)\n  ? b.course_days : null;\nconst last_fill_date = parseDate(b.last_fill_date);\nconst consent = b.consent === true;\nconst has_amount = b.refill_amount_pkr !== undefined && b.refill_amount_pkr !== null;\nconst refill_amount_pkr = (has_amount && isPkr(b.refill_amount_pkr) && b.refill_amount_pkr > 0)\n  ? b.refill_amount_pkr : null;\nconst prefRaw = String(b.preference || b.fulfilment_preference || '').trim().toLowerCase();\nconst preference = ['pickup', 'delivery'].includes(prefRaw) ? prefRaw : null;\nconst prescription_required = b.prescription_required === true;\nconst prescription_on_file = b.prescription_on_file === true;\nconst errors = [];\nif (!phone_valid) errors.push('valid Pakistani patient mobile number missing (+92 / 03xx)');\nif (!patient_first_name) errors.push('patient first name missing');\nif (course_days === null) errors.push('course length in days missing or invalid - refill date cannot be worked out');\nif (!last_fill_date) errors.push('valid last fill date missing (YYYY-MM-DD)');\nif (!consent) errors.push('written patient consent not recorded - no reminder may be sent');\nif (has_amount && refill_amount_pkr === null) errors.push('refill amount invalid - pharmacy to set a whole rupee amount or leave it out');\nif (prefRaw && !preference) errors.push('preference must be pickup or delivery');\nconst run_out_date = (course_days !== null && last_fill_date)\n  ? addDays(last_fill_date, course_days) : null;\n// Pharmacy priority: run-out close or passed, prescription paperwork, delivery.\nlet score = 0; const reasons = [];\nif (run_out_date) {\n  const days = Math.round((Date.parse(run_out_date + 'T00:00:00Z') -\n    Date.parse(todayUtc() + 'T00:00:00Z')) / 86400000);\n  if (days < 0) { score += 50; reasons.push('supply ran out ' + Math.abs(days) + ' day(s) ago'); }\n  else if (days <= 4) { score += 40; reasons.push('runs out in ' + days + ' day(s)'); }\n  else if (days <= 7) { score += 20; reasons.push('runs out in ' + days + ' day(s)'); }\n}\nif (prescription_required && !prescription_on_file) {\n  score += 30; reasons.push('prescription required, none on file');\n}\nif (preference === 'delivery') { score += 10; reasons.push('delivery preferred'); }\nscore = Math.min(100, score);\nconst priority = score >= 70 ? 'HOT' : score >= 45 ? 'WARM' : 'STANDARD';\nreturn [{ json: {\n  enrolment_id: String(b.enrolment_id || b.patient_id ||\n    ('RX-' + Date.now().toString(36).toUpperCase())),\n  patient_first_name, pharmacy_name, phone, phone_valid,\n  course_days, last_fill_date, run_out_date, next_refill_date: run_out_date,\n  consent, refill_amount_pkr, preference,\n  prescription_required, prescription_on_file,\n  opt_out, priority_score: score, priority, priority_reasons: reasons,\n  valid: errors.length === 0 && !opt_out, errors,\n  received_at: new Date().toISOString(),\n} }];"
+      },
+      "id": "4b23cd0c-a12b-42b1-bb54-f00671fedefc",
+      "name": "Validate Enrolment",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "bcef76a0-7d10-44c7-a8b7-806e49fc5ca6",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "84e9f6cf-2ee9-42e9-b204-bb246c49d166",
+      "name": "Valid Enrolment?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nfunction parseDate(s) {\n  const v = String(s || '').trim();\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(v)) return null;\n  const d = new Date(v + 'T00:00:00Z');\n  return (!Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v) ? v : null;\n}\nfunction addDays(dateStr, days) {\n  const d = new Date(dateStr + 'T00:00:00Z');\n  d.setUTCDate(d.getUTCDate() + days);\n  return d.toISOString().slice(0, 10);\n}\nconst todayUtc = () => new Date().toISOString().slice(0, 10);\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nconst replyLine = 'Reply 1 to reorder for pickup, 2 to reorder for delivery, ' +\n  '3 if not now, HUMAN to talk to the pharmacist, or STOP to opt out.';\nconst amountLine = amt => (isPkr(amt) && amt > 0)\n  ? ' Refill amount set by the pharmacy: ' + fmt(amt) + '.' : '';\n// 2) Welcome message: first name only, pharmacy name, run-out date, reply\n// options, STOP line. No medicine or condition name, ever.\nconst j = $input.first().json;\nreturn [{ json: { ...j, status: 'ENROLLED', medical_advice_given: false,\n  patient_reply: `Assalamualaikum ${j.patient_first_name}, ${j.pharmacy_name} has set your refill reminder. Your current supply is due to run out on ${j.run_out_date}, and we will remind you before then so you do not miss a day.${amountLine(j.refill_amount_pkr)}\\n${replyLine}`,\n  pharmacy_alert: `[${j.priority} ${j.priority_score}] Refill enrolment ${j.enrolment_id}: ${j.patient_first_name}, ${j.phone}, ${j.course_days}-day course, runs out ${j.run_out_date}${j.preference ? ', prefers ' + j.preference : ''}${j.prescription_required ? (j.prescription_on_file ? ', prescription on file' : ', prescription required - none on file') : ''}. Reasons: ${j.priority_reasons.join(', ') || 'standard refill cycle'}.`,\n} }];"
+      },
+      "id": "8a126ea1-4e67-4b47-a0aa-b95940adb3ee",
+      "name": "Send Welcome",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "2b377813-787b-475c-a20f-d372b9016963",
+      "name": "Respond Enrol",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const j = $input.first().json;\nif (j.opt_out) return [{ json: { ...j, status: 'OPTED_OUT', medical_advice_given: false,\n  patient_reply: 'You have been unsubscribed from refill reminders. Reply START anytime to opt back in, or contact the pharmacy directly.' } }];\nconst mayMessage = j.consent === true && j.phone_valid;\nreturn [{ json: { ...j, status: 'NEEDS_DETAILS', medical_advice_given: false,\n  pharmacy_alert: `[ENROLMENT HELD] ${j.enrolment_id} not started: ${j.errors.join('; ')}. Fix and resend - nothing was guessed and no reminder was sent.`,\n  patient_reply: mayMessage\n    ? 'Assalamualaikum, the pharmacy is setting up your refill reminder and will confirm shortly. Need a person? Reply HUMAN.'\n    : null } }];"
+      },
+      "id": "138da3ac-d674-4dc4-889f-f4ba50101bf7",
+      "name": "Hold Enrolment",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "a3d66ac9-2e2e-458d-a5d3-0e7df12c04cb",
+      "name": "Respond Held",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        880,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "pharmacy-reminder",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "9f7d3756-7449-4368-823e-7b4fe479f535",
+      "name": "Reminder Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        320
+      ],
+      "webhookId": "pharmacy-reminder"
+    },
+    {
+      "parameters": {
+        "jsCode": "const fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nfunction parseDate(s) {\n  const v = String(s || '').trim();\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(v)) return null;\n  const d = new Date(v + 'T00:00:00Z');\n  return (!Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v) ? v : null;\n}\nfunction addDays(dateStr, days) {\n  const d = new Date(dateStr + 'T00:00:00Z');\n  d.setUTCDate(d.getUTCDate() + days);\n  return d.toISOString().slice(0, 10);\n}\nconst todayUtc = () => new Date().toISOString().slice(0, 10);\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nconst replyLine = 'Reply 1 to reorder for pickup, 2 to reorder for delivery, ' +\n  '3 if not now, HUMAN to talk to the pharmacist, or STOP to opt out.';\nconst amountLine = amt => (isPkr(amt) && amt > 0)\n  ? ' Refill amount set by the pharmacy: ' + fmt(amt) + '.' : '';\n// 3) Reminder ladder fired by schedule against the run-out date:\n// D-4, D-1, run-out day, D+3 lapse. Suppressed if refilled, opted out,\n// no consent, that step already sent, paused, or snoozed. Copy carries\n// first name, pharmacy, run-out date, reply options and the STOP line \u2014\n// never a medicine or condition name.\nconst b = $input.first().json.body || $input.first().json;\nconst p = b.patient || {};\nconst stepMap = { 'd-4': 'd_minus_4', 'd_minus_4': 'd_minus_4',\n  'd-1': 'd_minus_1', 'd_minus_1': 'd_minus_1',\n  'run-out': 'run_out_day', 'run_out': 'run_out_day', 'run_out_day': 'run_out_day', 'd0': 'run_out_day',\n  'd+3': 'd_plus_3', 'd_plus_3': 'd_plus_3' };\nconst step = stepMap[String(b.step || '').trim().toLowerCase()] || null;\nconst name = firstName(p.patient_first_name) || 'there';\nconst pharmacy = String(p.pharmacy_name || 'your pharmacy').trim() || 'your pharmacy';\nconst runOut = parseDate(p.run_out_date || p.next_refill_date);\nconst amount = (isPkr(p.refill_amount_pkr) && p.refill_amount_pkr > 0) ? p.refill_amount_pkr : null;\nconst today = parseDate(b.today) || todayUtc();\nconst snoozed = p.snoozed_until && parseDate(p.snoozed_until) && p.snoozed_until >= today;\nlet out;\nif (!step) {\n  out = { status: 'REMINDER_SUPPRESSED', reason: 'unknown reminder step: ' + String(b.step || '') };\n} else if (p.opted_out === true || p.status === 'OPTED_OUT' || p.status === 'opted_out') {\n  out = { status: 'REMINDER_SUPPRESSED', step, reason: 'patient opted out' };\n} else if (p.consent !== true) {\n  out = { status: 'REMINDER_SUPPRESSED', step, reason: 'no written consent on record',\n    pharmacy_alert: `[REMINDER HELD] ${p.enrolment_id || ''} ${step} not sent: no written consent on record.` };\n} else if (p.refilled === true || p.status === 'REFILLED' || p.status === 'refilled_cycle') {\n  out = { status: 'REMINDER_SUPPRESSED', step, reason: 'refill already dispensed for this cycle' };\n} else if (p.reminders_paused === true || p.paused === true || p.status === 'complaint') {\n  out = { status: 'REMINDER_SUPPRESSED', step, reason: 'reminders paused by the pharmacy' };\n} else if (snoozed) {\n  out = { status: 'REMINDER_SUPPRESSED', step, reason: 'patient snoozed reminders until ' + p.snoozed_until };\n} else if (Array.isArray(p.reminders_sent) && p.reminders_sent.includes(step)) {\n  out = { status: 'REMINDER_SUPPRESSED', step, reason: 'step already sent: ' + step };\n} else if (!runOut) {\n  out = { status: 'REMINDER_SUPPRESSED', step, reason: 'run-out date missing - pharmacy to fix the course record',\n    pharmacy_alert: `[REMINDER HELD] ${p.enrolment_id || ''} ${step} not sent: run-out date missing.` };\n} else if (step === 'd_minus_4') {\n  out = { status: 'REMINDER_SENT', step,\n    patient_message: `Assalamualaikum ${name}, a refill reminder from ${pharmacy}: your current supply runs out on ${runOut}, in 4 days.${amountLine(amount)}\\n${replyLine}` };\n} else if (step === 'd_minus_1') {\n  out = { status: 'REMINDER_SENT', step,\n    patient_message: `Assalamualaikum ${name}, your supply from ${pharmacy} runs out tomorrow, ${runOut}. Reorder today so there is no gap.${amountLine(amount)}\\n${replyLine}` };\n} else if (step === 'run_out_day') {\n  out = { status: 'REMINDER_SENT', step,\n    patient_message: `Assalamualaikum ${name}, your supply from ${pharmacy} runs out today, ${runOut}. Reply now and the pharmacy will prepare your refill.${amountLine(amount)}\\n${replyLine}` };\n} else {\n  out = { status: 'REMINDER_SENT', step,\n    pharmacy_call_task: `Refill lapsed 3 days for ${name} (${p.phone || ''}): pharmacist to call, check the patient is well, agree pickup or delivery, and note the outcome.`,\n    patient_message: `Assalamualaikum ${name}, your supply from ${pharmacy} ran out on ${runOut} and we have not heard from you. Please reply so we can help you restart without a longer gap.${amountLine(amount)}\\n${replyLine}` };\n}\nreturn [{ json: { enrolment_id: p.enrolment_id || null, medical_advice_given: false, ...out } }];"
+      },
+      "id": "917baba4-fabf-4267-8c70-1924844eee86",
+      "name": "Reminder Ladder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "04347f70-2ceb-45da-a312-4b8b02991330",
+      "name": "Respond Reminder",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "pharmacy-patient-reply",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "e0b89d23-269f-47e8-91f4-11e83f224ffa",
+      "name": "Patient Reply Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        560
+      ],
+      "webhookId": "pharmacy-patient-reply"
+    },
+    {
+      "parameters": {
+        "jsCode": "const fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nfunction parseDate(s) {\n  const v = String(s || '').trim();\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(v)) return null;\n  const d = new Date(v + 'T00:00:00Z');\n  return (!Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v) ? v : null;\n}\nfunction addDays(dateStr, days) {\n  const d = new Date(dateStr + 'T00:00:00Z');\n  d.setUTCDate(d.getUTCDate() + days);\n  return d.toISOString().slice(0, 10);\n}\nconst todayUtc = () => new Date().toISOString().slice(0, 10);\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nconst replyLine = 'Reply 1 to reorder for pickup, 2 to reorder for delivery, ' +\n  '3 if not now, HUMAN to talk to the pharmacist, or STOP to opt out.';\nconst amountLine = amt => (isPkr(amt) && amt > 0)\n  ? ' Refill amount set by the pharmacy: ' + fmt(amt) + '.' : '';\n// 4) Patient reply: 1 reorder pickup / 2 reorder delivery / 3 not now /\n// HUMAN / STOP. Any medical, dosage, side-effect or pregnancy question\n// hands straight to the pharmacist \u2014 the bot gives NO medical advice,\n// ever. A prescription-required refill with no prescription on file is\n// never auto-dispensed: the patient is asked for a prescription photo or\n// a visit, and a pharmacy task is raised.\nconst b = $input.first().json.body || $input.first().json;\nconst p = b.patient || {};\nconst reply = String(b.reply || b.message || b.text || '').trim();\nconst name = firstName(p.patient_first_name) || 'there';\nconst pharmacy = String(p.pharmacy_name || 'the pharmacy').trim() || 'the pharmacy';\nconst amount = (isPkr(p.refill_amount_pkr) && p.refill_amount_pkr > 0) ? p.refill_amount_pkr : null;\nconst rxBlocked = p.prescription_required === true && p.prescription_on_file !== true;\nconst MEDICAL = /\\b(dose|dosage|side ?effects?|pregnan\\w*|allergic|allergy|rash|vomit\\w*|dizz\\w*|bleeding|fever|pain|symptoms?|how many (tablets?|capsules?|pills?)|tablets?|capsules?|mg\\b|increase|decrease|reduce|double|skip(ped)? (a |the )?dose|stop taking|start taking|substitute|alternative medicine|expired|blood pressure|sugar level|breath\\w*|swelling|infection|can i take|should i take|is it safe)\\b/i;\nlet out;\nif (/^(stop|unsubscribe)[.! ]*$/i.test(reply)) {\n  out = { status: 'OPTED_OUT', reminders_paused: true,\n    patient_reply: 'You have been unsubscribed from refill reminders. Reply START anytime to opt back in, or contact the pharmacy directly.' };\n} else if (MEDICAL.test(reply)) {\n  out = { status: 'PHARMACIST_HANDOFF', urgent: true, reminders_paused: false,\n    pharmacy_alert: `[PHARMACIST HANDOFF] ${name} ${p.phone || ''} asked a clinical question on ${p.enrolment_id || ''}: \"${reply.slice(0, 200)}\". Pharmacist to reply personally today. No advice was given by the system.`,\n    patient_reply: `Assalamualaikum ${name}, that is a question for the pharmacist personally, so it has been passed to ${pharmacy} and the pharmacist will reply to you directly. If you feel unwell, please contact the pharmacy or a doctor straight away.` };\n} else if (/^(1|pickup|pick up|collect)[.! ]*$/i.test(reply) ||\n           /^(2|delivery|deliver|home delivery)[.! ]*$/i.test(reply)) {\n  const delivery = /^(2|delivery|deliver|home delivery)[.! ]*$/i.test(reply);\n  if (rxBlocked) {\n    out = { status: 'PRESCRIPTION_NEEDED', fulfilment: delivery ? 'delivery' : 'pickup',\n      dispense_ready: false, urgent: false,\n      pharmacy_alert: `[PRESCRIPTION NEEDED] ${name} ${p.phone || ''} asked to reorder (${delivery ? 'delivery' : 'pickup'}) on ${p.enrolment_id || ''}, but this refill needs a prescription and none is on file. Patient asked to send a prescription photo or visit. Nothing was dispensed.`,\n      patient_reply: `Assalamualaikum ${name}, before ${pharmacy} can prepare this refill we need a current prescription on file. Please send a clear photo of your prescription here, or visit the pharmacy with it, and the pharmacist will take it from there.` };\n  } else {\n    out = { status: delivery ? 'REORDER_DELIVERY' : 'REORDER_PICKUP',\n      fulfilment: delivery ? 'delivery' : 'pickup', dispense_ready: false,\n      pharmacy_alert: `[REORDER ${delivery ? 'DELIVERY' : 'PICKUP'}] ${name} ${p.phone || ''} reordered on ${p.enrolment_id || ''}. Pharmacist to prepare, record the dispense, and confirm ${delivery ? 'delivery' : 'ready for pickup'}${amount ? '. Amount set by pharmacy: ' + fmt(amount) : ''}.`,\n      patient_reply: `Shukriya ${name}. Your reorder for ${delivery ? 'delivery' : 'pickup'} is with ${pharmacy}.${amountLine(amount)} The pharmacist will confirm once it is ${delivery ? 'out for delivery' : 'ready to collect'}.` };\n  }\n} else if (/^(3|not now|later|snooze)[.! ]*$/i.test(reply) ||\n           /\\b(not now|remind me later|still have (some|enough)|have enough)\\b/i.test(reply)) {\n  const daysRaw = Number(b.snooze_days);\n  const snooze_days = Number.isInteger(daysRaw) && daysRaw >= 1 && daysRaw <= 30 ? daysRaw : 7;\n  const snoozed_until = addDays(parseDate(b.today) || todayUtc(), snooze_days);\n  out = { status: 'SNOOZED', snooze_days, snoozed_until,\n    pharmacy_note: `${name} snoozed refill reminders for ${snooze_days} day(s), until ${snoozed_until}.`,\n    patient_reply: `No problem ${name}. We will remind you again after ${snoozed_until}. Reply 1 for pickup or 2 for delivery anytime before then, HUMAN for the pharmacist, or STOP to opt out.` };\n} else if (/\\b(complaint|complain|not happy|unhappy|rude|wrong (medicine|item|order)|charged wrong|overcharged)\\b/i.test(reply)) {\n  out = { status: 'COMPLAINT', urgent: true, reminders_paused: true,\n    pharmacy_alert: `[COMPLAINT] ${name} ${p.phone || ''} wrote: \"${reply.slice(0, 200)}\" - pharmacy owner to contact the patient today. Reminders paused.`,\n    patient_reply: 'Sorry about that. The pharmacy owner has been alerted and will contact you directly today. Refill reminders are paused until this is sorted out.' };\n} else if (/^(human|pharmacist|person|call me)[.! ]*$/i.test(reply) || reply.toLowerCase().includes('talk to')) {\n  out = { status: 'HUMAN_HANDOFF',\n    pharmacy_alert: `[HANDOFF] ${name} ${p.phone || ''} asked for a person about ${p.enrolment_id || ''}.`,\n    patient_reply: `Sure ${name}, the pharmacist at ${pharmacy} will contact you directly. Please share your question here.` };\n} else {\n  out = { status: 'CLARIFY',\n    patient_reply: 'Just so we record this correctly: ' + replyLine,\n    pharmacy_note: 'Unclear patient reply, clarification sent (nothing guessed): \"' + reply.slice(0, 120) + '\"' };\n}\nreturn [{ json: { enrolment_id: p.enrolment_id || null, reply,\n  medical_advice_given: false, ...out } }];"
+      },
+      "id": "5d869859-ef95-49d8-b9e7-ba8b11ee8db3",
+      "name": "Handle Patient Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "d028430e-c10e-439d-81e7-ca4e2bc8c78a",
+      "name": "Respond Patient Reply",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "pharmacy-dispense",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "383b4b9d-9904-4f70-a9b3-43d44568508b",
+      "name": "Dispense Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        800
+      ],
+      "webhookId": "pharmacy-dispense"
+    },
+    {
+      "parameters": {
+        "jsCode": "const fmt = n => 'Rs ' + Number(n).toLocaleString('en-US');\nconst isPkr = n => typeof n === 'number' && Number.isInteger(n) && n >= 0;\nfunction normPhone(raw) {\n  let p = String(raw || '').replace(/[\\s\\-()]/g, '');\n  if (p.startsWith('+92')) p = p.slice(3);\n  else if (p.startsWith('92') && p.length === 12) p = p.slice(2);\n  else if (p.startsWith('0')) p = p.slice(1);\n  const valid = /^3\\d{9}$/.test(p);\n  return { phone: valid ? '+92' + p : String(raw || '').trim(), valid };\n}\nfunction parseDate(s) {\n  const v = String(s || '').trim();\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(v)) return null;\n  const d = new Date(v + 'T00:00:00Z');\n  return (!Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v) ? v : null;\n}\nfunction addDays(dateStr, days) {\n  const d = new Date(dateStr + 'T00:00:00Z');\n  d.setUTCDate(d.getUTCDate() + days);\n  return d.toISOString().slice(0, 10);\n}\nconst todayUtc = () => new Date().toISOString().slice(0, 10);\nconst firstName = raw => String(raw || '').trim().split(/\\s+/)[0].slice(0, 40);\nconst replyLine = 'Reply 1 to reorder for pickup, 2 to reorder for delivery, ' +\n  '3 if not now, HUMAN to talk to the pharmacist, or STOP to opt out.';\nconst amountLine = amt => (isPkr(amt) && amt > 0)\n  ? ' Refill amount set by the pharmacy: ' + fmt(amt) + '.' : '';\n// 5) Dispense recorded by the PHARMACIST only. Resets the next refill\n// date to dispense date + course days, records the amount only when the\n// pharmacy provides it, and sends ready-for-pickup / out-for-delivery.\n// A prescription-required refill still needs a prescription on file (or\n// verified at the counter) before anything is dispensed.\nconst b = $input.first().json.body || $input.first().json;\nconst p = b.patient || {};\nconst name = firstName(p.patient_first_name) || 'there';\nconst pharmacy = String(p.pharmacy_name || 'the pharmacy').trim() || 'the pharmacy';\nconst course_days = (Number.isInteger(b.course_days) && b.course_days >= 1 && b.course_days <= 365)\n  ? b.course_days\n  : ((Number.isInteger(p.course_days) && p.course_days >= 1 && p.course_days <= 365)\n    ? p.course_days : null);\nconst dispense_date = parseDate(b.dispense_date) || todayUtc();\nconst fulfilRaw = String(b.fulfilment || p.preference || 'pickup').trim().toLowerCase();\nconst fulfilment = fulfilRaw === 'delivery' ? 'delivery' : 'pickup';\nconst has_amount = b.amount_pkr !== undefined && b.amount_pkr !== null;\nconst amount_pkr = (has_amount && isPkr(b.amount_pkr) && b.amount_pkr > 0) ? b.amount_pkr : null;\nconst rxBlocked = p.prescription_required === true &&\n  p.prescription_on_file !== true && b.prescription_verified !== true;\nlet out;\nif (b.recorded_by_pharmacist !== true) {\n  out = { status: 'DISPENSE_HELD', dispensed: false,\n    pharmacy_alert: `[DISPENSE HELD] ${p.enrolment_id || ''} was not recorded by the pharmacist, so nothing was dispensed in the system and no message was sent.` };\n} else if (course_days === null) {\n  out = { status: 'DISPENSE_HELD', dispensed: false,\n    pharmacy_alert: `[DISPENSE HELD] ${p.enrolment_id || ''}: course length missing, so the next refill date cannot be set. Pharmacist to record the course days - nothing was guessed.` };\n} else if (has_amount && amount_pkr === null) {\n  out = { status: 'DISPENSE_HELD', dispensed: false,\n    pharmacy_alert: `[DISPENSE HELD] ${p.enrolment_id || ''}: amount invalid. Record the exact amount charged, or leave it out - no amount was guessed.` };\n} else if (rxBlocked) {\n  out = { status: 'DISPENSE_HELD', dispensed: false,\n    pharmacy_alert: `[DISPENSE HELD] ${p.enrolment_id || ''}: this refill needs a prescription and none is on file or verified. Ask the patient for a prescription photo or a visit first.` };\n} else {\n  const next_refill_date = addDays(dispense_date, course_days);\n  const opted = p.opted_out === true || p.status === 'OPTED_OUT' || p.status === 'opted_out';\n  const delivery = fulfilment === 'delivery';\n  out = { status: delivery ? 'DISPENSED_DELIVERY' : 'DISPENSED_PICKUP',\n    dispensed: true, dispense_date, course_days, fulfilment,\n    amount_pkr, next_refill_date, run_out_date: next_refill_date,\n    reminders_sent: [], message_sent: !opted,\n    patient_message: opted ? null :\n      (delivery\n        ? `Assalamualaikum ${name}, your refill from ${pharmacy} is out for delivery.${amountLine(amount_pkr)} Your next refill is due around ${next_refill_date}; we will remind you before then. Reply HUMAN for the pharmacist, or STOP to opt out.`\n        : `Assalamualaikum ${name}, your refill from ${pharmacy} is ready for pickup.${amountLine(amount_pkr)} Your next refill is due around ${next_refill_date}; we will remind you before then. Reply HUMAN for the pharmacist, or STOP to opt out.`),\n    pharmacy_note: `Dispensed ${p.enrolment_id || ''} (${fulfilment}) on ${dispense_date}${amount_pkr ? ', amount recorded ' + fmt(amount_pkr) : ', no amount recorded'}. Next refill ${next_refill_date}.${opted ? ' Patient opted out, message not sent.' : ''}` };\n}\nreturn [{ json: { enrolment_id: p.enrolment_id || null,\n  medical_advice_given: false, ...out } }];"
+      },
+      "id": "382ea063-24b1-4688-8ec9-befce14739d0",
+      "name": "Record Dispense",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        800
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "03c4d115-3e78-4744-a7bc-ab31dc12067d",
+      "name": "Respond Dispense",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        800
+      ]
+    }
+  ],
+  "connections": {
+    "Enrol Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Enrolment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Enrolment": {
+      "main": [
+        [
+          {
+            "node": "Valid Enrolment?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Enrolment?": {
+      "main": [
+        [
+          {
+            "node": "Send Welcome",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Hold Enrolment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Welcome": {
+      "main": [
+        [
+          {
+            "node": "Respond Enrol",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hold Enrolment": {
+      "main": [
+        [
+          {
+            "node": "Respond Held",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reminder Webhook": {
+      "main": [
+        [
+          {
+            "node": "Reminder Ladder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reminder Ladder": {
+      "main": [
+        [
+          {
+            "node": "Respond Reminder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Patient Reply Webhook": {
+      "main": [
+        [
+          {
+            "node": "Handle Patient Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handle Patient Reply": {
+      "main": [
+        [
+          {
+            "node": "Respond Patient Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dispense Webhook": {
+      "main": [
+        [
+          {
+            "node": "Record Dispense",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Dispense": {
+      "main": [
+        [
+          {
+            "node": "Respond Dispense",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
