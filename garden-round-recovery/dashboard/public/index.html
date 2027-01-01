@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Garden Round — Ahmer Ali</title>
+<style>
+:root{--bg:#fbfbfa;--surface:#fff;--text:#1a2b1f;--dim:#6b7568;--border:#e7eae3;
+--accent:#7fae00;--accent-soft:#f0f6df;--ink:#15301d;--lime:#c8f53a;--red:#b3261e;--amber:#9a6200;
+--ease-out:cubic-bezier(.23,1,.32,1)}
+*{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;
+background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased}
+.tnum{font-variant-numeric:tabular-nums}
+button{font:inherit;cursor:pointer;min-height:2.25rem}
+.btn{transition:background-color 150ms ease,color 150ms ease,border-color 150ms ease,transform 160ms var(--ease-out)}
+.btn:active{transform:scale(.97)}
+.app{display:flex;min-height:100dvh;width:100%}
+aside{width:232px;flex-shrink:0;border-right:1px solid var(--border);background:var(--surface);
+padding:18px 14px;display:flex;flex-direction:column;gap:4px;transition:width 200ms var(--ease-out)}
+aside.closed{width:64px}aside.closed .lbl,aside.closed .brand-text{display:none}
+.brand{display:flex;align-items:center;gap:10px;padding:2px 8px 16px}
+.brand b{font-size:15px;letter-spacing:-.01em;display:block}
+.brand span{font-size:12px;color:var(--dim)}
+nav{display:flex;flex-direction:column;gap:2px}
+nav button{display:flex;align-items:center;gap:10px;border:0;background:none;text-align:left;
+padding:9px 10px;border-radius:8px;font-size:14px;font-weight:500;color:#33463a}
+nav button:hover{background:#f4f7ec}nav button.on{background:var(--accent-soft);color:var(--ink);font-weight:600}
+nav .count{margin-left:auto;font-size:12px;color:var(--dim)}
+.collapse{margin-top:auto;border:0;background:none;color:var(--dim);text-align:left;padding:9px 10px;font-size:13px;border-radius:8px}
+.collapse:hover{background:#f4f7ec}
+main{flex:1;min-width:0;padding:22px 28px 40px}
+.top{display:flex;align-items:center;gap:12px;margin-bottom:20px}
+.top h1{font-size:20px;letter-spacing:-.02em;margin:0}
+.top .live{margin-left:auto;font-size:12px;font-weight:600;color:var(--accent)}
+.burger{display:none;border:1px solid var(--border);background:var(--surface);border-radius:8px;width:38px;padding:0;font-size:17px}
+.stats{display:grid;grid-template-columns:repeat(6,1fr);border-top:1px solid var(--border);
+border-bottom:1px solid var(--border);margin-bottom:26px}
+.stat{padding:14px 16px 14px 0}.stat+.stat{border-left:1px solid var(--border);padding-left:16px}
+.stat b{font-size:24px;font-weight:650;letter-spacing:-.02em;display:block}
+.stat span{font-size:12px;color:var(--dim)}
+.stat.alert b{color:var(--amber)}.stat.urgent b{color:var(--red)}
+h2{font-size:15px;font-weight:600;letter-spacing:-.01em;margin:0 0 6px}
+.row{display:flex;align-items:center;gap:14px;padding:13px 0;border-top:1px solid var(--border)}
+.row:first-of-type{border-top:0}
+.avatar{width:36px;height:36px;flex-shrink:0;border-radius:50%;background:#eef3e2;color:#46601f;
+display:grid;place-items:center;font-weight:600;font-size:13px}
+.grow{flex:1;min-width:0}.grow b{font-size:14px;font-weight:600}
+.sub{font-size:13px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.status{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:500;color:#33463a;white-space:nowrap}
+.dot{width:6px;height:6px;border-radius:99px;flex-shrink:0}
+.amount{font-size:14px;font-weight:600;text-align:right;white-space:nowrap}
+.risk{width:84px;flex-shrink:0}.risk .top-line{display:flex;justify-content:space-between;font-size:12px}
+.risk .bar{margin-top:4px;height:3px;border-radius:99px;background:#ecefe7;overflow:hidden}
+.risk .fill{height:100%;border-radius:99px;transition:width 240ms var(--ease-out)}
+.actions{display:flex;gap:6px;flex-wrap:wrap}
+.act{border:1px solid #e0e4da;background:var(--surface);border-radius:8px;padding:6px 12px;
+font-size:13px;font-weight:500;color:#33463a}
+.act:hover{border-color:#c9d4ba;background:#f7faf0}
+.act.primary{background:var(--ink);border-color:var(--ink);color:#fff}
+.act.primary:hover{background:#1e4229}
+.chart{margin:8px 0 30px;max-width:720px}
+.bar-row{display:grid;grid-template-columns:170px 1fr 32px;gap:12px;align-items:center;padding:5px 0;font-size:13px}
+.bar-row .track{height:14px;background:#f0f2ea;border-radius:4px;overflow:hidden}
+.bar-row .fill{height:100%;background:var(--accent);border-radius:4px;transition:width 240ms var(--ease-out)}
+.bar-row .n{text-align:right;color:var(--dim)}
+.empty{color:var(--dim);font-size:14px;padding:18px 0}
+.evt{display:flex;gap:14px;padding:10px 0;border-top:1px solid var(--border);font-size:13px}
+.evt:first-of-type{border-top:0}.evt time{color:var(--dim);white-space:nowrap}
+.task-urgent b{color:var(--red)}
+section.view{display:none}section.view.on{display:block;animation:fade 200ms var(--ease-out) both}
+@keyframes fade{from{opacity:0}}
+@media(prefers-reduced-motion:reduce){.btn:active{transform:none}section.view.on{animation:none}}
+@media(max-width:1100px){.stats{grid-template-columns:repeat(3,1fr)}
+.stat:nth-child(4){border-left:0;padding-left:0}.stat{border-top:1px solid var(--border)}
+.stat:nth-child(-n+3){border-top:0}}
+@media(max-width:760px){
+aside{position:fixed;inset:0 auto 0 0;z-index:60;transform:translateX(-100%);transition:transform 240ms var(--ease-out)}
+aside.open{transform:none;box-shadow:0 0 40px rgba(0,0,0,.18)}
+aside.closed{width:232px}aside.closed .lbl,aside.closed .brand-text{display:block}
+.burger{display:block}main{padding:16px 16px 32px}
+.stats{grid-template-columns:repeat(2,1fr)}
+.stat{border-top:1px solid var(--border);padding-left:0}
+.stat:nth-child(odd){border-left:0;padding-left:0}
+.stat:nth-child(even){border-left:1px solid var(--border);padding-left:14px}
+.stat:nth-child(-n+2){border-top:0}
+.row{display:grid;grid-template-columns:36px 1fr auto;column-gap:12px;row-gap:8px}
+.row .avatar{grid-row:1}.row .grow{grid-column:2}.row .amount{grid-column:3;grid-row:1}
+.row .risk{grid-column:2;width:110px}.row .status{grid-column:3;justify-self:end}
+.row .actions{grid-column:2/4}.row .actions .act{flex:1}
+.sub{white-space:normal}.bar-row{grid-template-columns:120px 1fr 28px}}
+
+.tag{font-size:11px;font-weight:600;color:var(--dim);border:1px solid var(--border);
+border-radius:99px;padding:1px 7px;vertical-align:1px}
+.when{font-size:13px;font-weight:600;text-align:right;white-space:nowrap}
+.when span{display:block;font-size:12px;font-weight:400;color:var(--dim)}
+@media(max-width:760px){.row .when{grid-column:3;grid-row:1}}
+</style></head><body>
+
+<div class="app">
+<aside id="side">
+  <div class="brand">
+    
+    <div class="brand-text"><b>Ahmer Ali</b><span>Garden round</span></div>
+  </div>
+  <nav id="nav"></nav>
+  <button class="collapse btn" id="collapse" aria-label="Collapse sidebar">‹ <span class="lbl">Collapse</span></button>
+</aside>
+<main>
+  <div class="top">
+    <button class="burger btn" id="burger" aria-label="Open menu">☰</button>
+    <h1 id="title">Overview</h1>
+    <span class="live">● Live</span>
+  </div>
+  <section class="view on" id="view-overview">
+    <div class="stats" id="stats"></div>
+    <h2>Visits by status</h2>
+    <div class="chart" id="chart"></div>
+    <h2>Needs attention</h2>
+    <div id="attention"></div>
+  </section>
+  <section class="view" id="view-round"><h2>Round visits</h2><div id="round"></div></section>
+  <section class="view" id="view-quotes"><h2>Quotes</h2><div id="quotes"></div></section>
+  <section class="view" id="view-tasks"><h2>Owner tasks</h2><div id="tasks"></div></section>
+  <section class="view" id="view-activity"><h2>Activity</h2><div id="activity"></div></section>
+</main>
+</div>
+<script>
+const LABEL={scheduled:'Scheduled',confirmed:'Confirmed',skipped_round_kept:'Skipped — round kept',
+reschedule_requested:'Reschedule requested',bump_accepted:'Moved — weather',
+bump_alternative:'Needs another day',complaint:'Complaint',owner_handoff:'Owner handoff',
+clarify:'Clarify reply',completed:'Completed',not_completed:'Not completed — not charged',
+photo_missing:'Photo missing — invoice held',opted_out:'Opted out',
+quote_sent:'Quote sent',needs_details:'Needs details',booked_round:'On the round',declined:'Declined'};
+const DOT={scheduled:'#7fae00',confirmed:'#2f7d32',skipped_round_kept:'#93a86b',
+reschedule_requested:'#a8861b',bump_accepted:'#6d8f3a',bump_alternative:'#c07f00',
+complaint:'#b3261e',owner_handoff:'#6d8f3a',clarify:'#93a86b',completed:'#15301d',
+not_completed:'#b3261e',photo_missing:'#c07f00',opted_out:'#9aa294',
+quote_sent:'#7fae00',needs_details:'#c2512f',booked_round:'#2f7d32',declined:'#b6bcb0'};
+const VIEWS=[['overview','Overview'],['round','Round'],['quotes','Quotes'],['tasks','Tasks'],['activity','Activity']];
+let view='overview', data={quotes:[],visits:[],stats:{},tasks:[],events:[]};
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const initials=n=>(n||'?').trim().split(/\s+/).slice(0,2).map(w=>w[0]||'').join('').toUpperCase()||'?';
+const svc=s=>esc(String(s||'—').replace(/_/g,' '));
+const tag=x=>x.is_sample?' <span class="tag">Sample</span>':'';
+function price(q){
+ if(q.quote_aud)return 'A$'+q.quote_aud+' / visit';
+ if(q.quote_low_aud)return 'A$'+q.quote_low_aud+'–'+q.quote_high_aud;
+ return q.status==='quote_sent'?'Owner to price':'—';}
+function when(v){
+ if(!v.visit_date)return '<span class="when">No date yet</span>';
+ const d=new Date(v.visit_date+'T00:00:00');
+ return `<span class="when">${esc(d.toLocaleDateString('en-AU',{weekday:'short',day:'numeric',month:'short'}))}<span>${svc(v.frequency)}</span></span>`;}
+function priority(q){if(!q.priority)return '';
+ const c=q.priority==='HOT'?'#b3261e':q.priority==='WARM'?'#c07f00':'#7fae00';
+ return `<div class="risk"><div class="top-line"><span style="color:${c};font-weight:500">${esc(q.priority.toLowerCase())}</span><span class="tnum" style="color:var(--dim)">${q.priority_score}</span></div><div class="bar"><div class="fill" style="width:${Math.max(3,Math.min(100,q.priority_score))}%;background:${c}"></div></div></div>`;}
+function visitRow(v){
+ return `<div class="row"><span class="avatar">${esc(initials(v.name))}</span>
+  <div class="grow"><b>${esc(v.name||'Customer')}</b>${tag(v)} <span class="sub">· ${esc(v.visit_id)}</span>
+   <div class="sub">${svc(v.service)} · ${esc(v.suburb||'')} · ${esc(v.phone||'')}</div>
+   ${v.status==='skipped_round_kept'&&v.next_visit_at?`<div class="sub">Round kept — next visit ${esc(v.next_visit_at)}. No charge for the skipped visit.</div>`:''}
+   ${v.status==='completed'?`<div class="sub">Photo proof saved${v.invoice_allowed?' · invoice allowed':''}${v.review_requested?' · review requested':''}</div>`:''}
+   ${v.status==='photo_missing'?'<div class="sub">Invoice held until the after photo is added.</div>':''}
+   ${v.status==='not_completed'?'<div class="sub">Customer told first. Not charged.</div>':''}</div>
+  <span class="status"><span class="dot" style="background:${DOT[v.status]||'#7fae00'}"></span>${esc(LABEL[v.status]||v.status)}</span>
+  <span class="amount tnum">${v.amount_aud?'A$'+v.amount_aud:''}</span>
+  ${when(v)}
+ </div>`;}
+function quoteRow(q){
+ return `<div class="row"><span class="avatar">${esc(initials(q.name))}</span>
+  <div class="grow"><b>${esc(q.name||'Customer')}</b>${tag(q)} <span class="sub">· ${esc(q.quote_id)}</span>
+   <div class="sub">${svc(q.lawn_size)} ${svc(q.service)} · ${svc(q.frequency)} · ${esc(q.suburb||'no suburb yet')} · ${esc(q.phone||'')}</div>
+   ${q.priority_reasons.length?`<div class="sub">${q.priority_reasons.map(esc).join(', ')}</div>`:''}
+   ${q.errors.length?`<div class="sub">Missing: ${q.errors.map(esc).join('; ')}</div>`:''}
+   ${q.owner_to_price?'<div class="sub">Large block — price from photos, no automatic price sent.</div>':''}</div>
+  ${priority(q)}
+  <span class="status"><span class="dot" style="background:${DOT[q.status]||'#7fae00'}"></span>${esc(LABEL[q.status]||q.status)}</span>
+  <span class="amount tnum">${esc(price(q))}</span>
+  ${q.status==='quote_sent'?`<span class="actions">
+    <button class="act btn primary" onclick="book('${esc(q.quote_id)}')">Book on round</button>
+    <button class="act btn" onclick="decline('${esc(q.quote_id)}')">Decline</button></span>`:''}
+ </div>`;}
+async function book(id){const r=await fetch('/api/quotes/'+encodeURIComponent(id)+'/book',
+ {method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+ if(!r.ok)alert((await r.json()).error||'Could not book quote');load();}
+async function decline(id){const r=await fetch('/api/quotes/'+encodeURIComponent(id)+'/decline',{method:'POST'});
+ if(!r.ok)alert((await r.json()).error||'Could not decline quote');load();}
+async function doneTask(id){const r=await fetch('/api/tasks/'+id+'/done',{method:'POST'});
+ if(!r.ok)alert((await r.json()).error||'Could not complete task');load();}
+function render(){
+ const s=data.stats;
+ document.getElementById('nav').innerHTML=VIEWS.map(([v,l])=>
+  `<button class="btn ${view===v?'on':''}" onclick="go('${v}')"><span class="lbl">${l}</span>${
+   v==='tasks'&&s.open_tasks?`<span class="count tnum">${s.open_tasks}</span>`:''}${
+   v==='round'?`<span class="count tnum">${data.visits.length}</span>`:''}${
+   v==='quotes'&&s.hot_quotes?`<span class="count tnum">${s.hot_quotes}</span>`:''}</button>`).join('');
+ document.getElementById('title').textContent=VIEWS.find(([v])=>v===view)[1];
+ VIEWS.forEach(([v])=>document.getElementById('view-'+v).classList.toggle('on',view===v));
+ document.getElementById('stats').innerHTML=`
+  <div class="stat"><b class="tnum">${s.visits_today??0}</b><span>Visits today</span></div>
+  <div class="stat ${s.hot_quotes?'alert':''}"><b class="tnum">${s.hot_quotes??0}</b><span>Hot quotes — call first</span></div>
+  <div class="stat"><b class="tnum">${s.confirmed??0}</b><span>Confirmed visits</span></div>
+  <div class="stat"><b class="tnum">${s.skipped_round_kept??0}</b><span>Skipped — round kept</span></div>
+  <div class="stat ${s.invoice_held?'alert':''}"><b class="tnum">${s.invoice_held??0}</b><span>Invoices held by billing guard</span></div>
+  <div class="stat ${s.urgent_tasks?'urgent':''}"><b class="tnum">${s.open_tasks??0}</b><span>Open tasks${s.urgent_tasks?' · '+s.urgent_tasks+' urgent':''}</span></div>`;
+ const stages=Object.entries(s.by_status||{}).map(([status,n])=>({status,n}))
+  .sort((a,b)=>b.n-a.n), max=Math.max(1,...stages.map(x=>x.n));
+ document.getElementById('chart').innerHTML=stages.length?stages.map(x=>
+  `<div class="bar-row"><span>${esc(LABEL[x.status]||x.status)}</span>
+   <span class="track"><span class="fill" style="display:block;width:${Math.round(x.n/max*100)}%"></span></span>
+   <span class="n tnum">${x.n}</span></div>`).join(''):'<p class="empty">No visits yet.</p>';
+ const attnVisits=data.visits.filter(v=>['complaint','owner_handoff','reschedule_requested','bump_alternative','photo_missing','not_completed'].includes(v.status));
+ const attnQuotes=data.quotes.filter(q=>q.status==='quote_sent'&&(q.priority==='HOT'||q.owner_to_price));
+ document.getElementById('attention').innerHTML=(attnQuotes.length||attnVisits.length)
+  ?attnQuotes.map(quoteRow).join('')+attnVisits.map(visitRow).join('')
+  :'<p class="empty">Nothing needs attention. Hot quotes, complaints and held invoices appear here.</p>';
+ document.getElementById('round').innerHTML=data.visits.length?data.visits.map(visitRow).join('')
+  :'<p class="empty">No round visits yet. Booked quotes appear here.</p>';
+ document.getElementById('quotes').innerHTML=data.quotes.length?data.quotes.map(quoteRow).join('')
+  :'<p class="empty">No quotes yet. New quote requests appear here automatically.</p>';
+ const open=data.tasks.filter(t=>t.status==='open');
+ document.getElementById('tasks').innerHTML=open.length?open.map(t=>
+  `<div class="row ${t.priority==='urgent'?'task-urgent':''}"><div class="grow"><b>${esc(t.title)}</b>${tag(t)}
+   <div class="sub">${esc(t.ref_id||'')}${t.phone?' · '+esc(t.phone):''}</div></div>
+   <button class="act btn" onclick="doneTask(${t.id})">Done</button></div>`).join('')
+  :'<p class="empty">No open tasks. Hot quotes and complaints appear here.</p>';
+ document.getElementById('activity').innerHTML=data.events.length?data.events.map(e=>
+  `<div class="evt"><time>${esc(new Date(e.created_at.replace(' ','T')+'Z').toLocaleString('en-AU',{day:'numeric',month:'short',hour:'numeric',minute:'2-digit'}))}</time>
+   <span><b>${esc(e.ref_id)}</b> · ${esc(String(e.detail||e.event).replace(/_/g,' '))}</span></div>`).join('')
+  :'<p class="empty">No activity yet.</p>';
+}
+function go(v){view=v;document.getElementById('side').classList.remove('open');render();}
+document.getElementById('burger').onclick=()=>document.getElementById('side').classList.toggle('open');
+document.getElementById('collapse').onclick=()=>document.getElementById('side').classList.toggle('closed');
+async function load(){
+ const [a,e]=await Promise.all([fetch('/api/overview'),fetch('/api/events')]);
+ data={...(await a.json()),events:(await e.json()).events};render();}
+load();setInterval(load,5000);
+</script></body></html>

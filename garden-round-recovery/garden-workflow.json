@@ -1,0 +1,326 @@
+{
+  "name": "Garden Round Recovery (Ahmer Ali)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "garden-quote",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "c67efac4-4512-4a4a-8dbe-39cba7889b8c",
+      "name": "Quote Request Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "garden-quote"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 1) Quote-request intake -> instant sourced-range quote + owner alert.\n// Pain: owner on the mower misses quote calls; unanswered quote requests are a\n// top complaint (Okason 81-review analysis: 10 quote requests never got a quote).\nconst b = $input.first().json.body || $input.first().json;\nconst msg = String(b.message || b.text || '').trim();\nconst opt_out = /^(stop|unsubscribe)[.! ]*$/i.test(msg);\nlet phone = String(b.phone || b.from || '').replace(/[^0-9+]/g, '');\nif (phone.startsWith('0061')) phone = '+' + phone.slice(2);\nelse if (phone.startsWith('61') && phone.length === 11) phone = '+' + phone;\nelse if (phone.startsWith('0')) phone = '+61' + phone.slice(1);\nconst phone_valid = /^\\+61[2-478]\\d{8}$/.test(phone);\nconst name = String(b.name || 'Customer').trim().slice(0, 60) || 'Customer';\nconst suburb = String(b.suburb || '').trim().slice(0, 60);\nconst lawn_size = String(b.lawn_size || '').toLowerCase().trim();\nconst service = String(b.service || 'mow').toLowerCase().replace(/[\\s-]+/g, '_');\nconst frequency = String(b.frequency || 'fortnightly').toLowerCase().replace(/[\\s-]+/g, '_');\nconst has_photos = b.has_photos === true;\nconst errors = [];\nif (!phone_valid) errors.push('valid Australian phone number missing');\nif (!['small', 'medium', 'large'].includes(lawn_size)) errors.push('lawn size missing (small, medium or large)');\nif (!suburb) errors.push('suburb missing');\nif (!['mow', 'maintenance', 'cleanup', 'hedge_trim'].includes(service)) errors.push('service not in list: ' + service);\nif (!['weekly', 'fortnightly', 'one_off'].includes(frequency)) errors.push('frequency not in list: ' + frequency);\n// Sourced indicative AU ranges only. Large lawns: no sourced typical -> owner quote.\nconst RATES = {\n  medium_fortnightly: { typical: 75, low: 60, high: 120, label: 'fortnightly maintenance, medium block' },\n  medium_weekly:      { typical: 75, low: 60, high: 120, label: 'regular maintenance, medium block' },\n  medium_one_off:     { typical: 100, low: 65, high: 150, label: 'one-off mow, medium block' },\n  small_fortnightly:  { typical: null, low: 45, high: 100, label: 'regular service, small lawn' },\n  small_weekly:       { typical: null, low: 45, high: 100, label: 'regular service, small lawn' },\n  small_one_off:      { typical: null, low: 45, high: 100, label: 'one-off service, small lawn' },\n};\nconst rate = RATES[lawn_size + '_' + frequency] || null;\nconst quote_aud = rate ? rate.typical : null;\nconst quote_range_aud = rate ? [rate.low, rate.high] : null;\n// Owner priority score: recurring round value first, then size, photos, cleanup value.\nlet score = 0; const reasons = [];\nif (frequency === 'fortnightly' || frequency === 'weekly') { score += 40; reasons.push('recurring round customer'); }\nif (lawn_size === 'large') { score += 25; reasons.push('large block'); }\nelse if (lawn_size === 'medium') { score += 20; reasons.push('medium block'); }\nif (service === 'cleanup') { score += 15; reasons.push('cleanup job'); }\nif (has_photos) { score += 15; reasons.push('photos sent'); }\nif (suburb) { score += 5; reasons.push('suburb given'); }\nscore = Math.min(100, score);\nconst priority = score >= 70 ? 'HOT' : score >= 45 ? 'WARM' : 'STANDARD';\nreturn [{ json: {\n  quote_id: 'GRD-' + Date.now().toString(36).toUpperCase(),\n  source: b.source || 'whatsapp', name, phone, phone_valid, suburb,\n  lawn_size, service, frequency, has_photos, opt_out,\n  quote_aud, quote_range_aud, quote_label: rate ? rate.label : null,\n  quote_basis: rate\n    ? 'Indicative Australia range from published 2026 price guides (whatsthedamage.com.au, jimsmowing.com.au); final price confirmed after photos/visit.'\n    : 'Large block: no fixed price quoted automatically; owner confirms after photos.',\n  priority_score: score, priority, priority_reasons: reasons,\n  valid: errors.length === 0 && !opt_out, errors,\n  received_at: new Date().toISOString(),\n} }];"
+      },
+      "id": "8915513a-a572-4671-8d45-bb057ae29d16",
+      "name": "Validate + Sourced Quote",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "dd87bcd7-6337-49a4-9f4a-55463c94a017",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "cf127214-e920-40b3-96bf-fc76bc566547",
+      "name": "Valid Quote Request?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 2) Instant quote reply + day-before round confirmation plan for new round members.\nconst j = $input.first().json;\nconst priceLine = j.quote_aud\n  ? `For a ${j.lawn_size} block on a ${j.frequency.replace('_', '-')} round, most customers pay around A$${j.quote_aud} a visit (typical range A$${j.quote_range_aud[0]}-A$${j.quote_range_aud[1]}). Final price is confirmed once we see photos of the yard.`\n  : j.quote_range_aud\n  ? `For a ${j.lawn_size} lawn, visits usually fall between A$${j.quote_range_aud[0]} and A$${j.quote_range_aud[1]}. Send a couple of photos and we will confirm your exact price.`\n  : 'For a large block we confirm the exact price from photos, so there are no surprises later.';\nconst photoAsk = j.has_photos ? '' : ' Please send 2-3 photos of the front and back yard.';\nreturn [{ json: { ...j, status: 'QUOTE_SENT',\n  customer_reply: `Hi ${j.name}, thanks for getting in touch - you do not need to wait for a callback. ${priceLine}${photoAsk} Reply YES to book your first visit, or HUMAN to talk to us.`,\n  owner_alert: `[${j.priority} ${j.priority_score}] New quote ${j.quote_id}: ${j.name} ${j.phone}, ${j.suburb}, ${j.lawn_size} ${j.service} ${j.frequency}${j.quote_aud ? ', around A$' + j.quote_aud + '/visit' : ', owner to price from photos'}. Reasons: ${j.priority_reasons.join(', ')}.`,\n  round_confirmation_template: 'Hi {name}, your garden visit is tomorrow {date}. Reply 1 to confirm, 2 to skip this visit (your round stays booked), 3 to reschedule. Need a person? Reply HUMAN.',\n} }];"
+      },
+      "id": "d6c2db54-8e58-49eb-a6ef-070b082f545b",
+      "name": "Instant Quote Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "ddfa0f5e-5991-4c93-ad7c-c51e68339570",
+      "name": "Respond Quote",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const j = $input.first().json;\nif (j.opt_out) return [{ json: { ...j, status: 'OPTED_OUT',\n  customer_reply: 'You have been unsubscribed from garden visit messages. Reply START anytime to opt back in.' } }];\nreturn [{ json: { ...j, status: 'NEEDS_DETAILS',\n  customer_reply: 'Hi, we can quote you straight away - we just need: ' + j.errors.join('; ') +\n    '. Please send your suburb, lawn size (small, medium or large) and a couple of yard photos. Need a person? Reply HUMAN.' } }];"
+      },
+      "id": "48dd6826-55d5-4fe3-bb21-c22a953ab0a5",
+      "name": "Ask For Missing Details",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "3fa4b4b0-6829-4668-883f-85fb7da96962",
+      "name": "Respond Needs Details",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        880,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "garden-round-reply",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "2af204da-f59b-4b33-84d2-4fd31b71c8af",
+      "name": "Round Reply Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        320
+      ],
+      "webhookId": "garden-round-reply"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 3) Round reply handling: confirm / skip-one-visit / reschedule / weather bump.\n// Skipping one visit never cancels the recurring round. A weather/crew bump\n// reaches the customer first, with the new day, before they notice a no-show.\nconst b = $input.first().json.body || $input.first().json;\nconst v = b.visit || {};\nconst reply = String(b.reply || b.message || b.text || '').trim();\nconst low = reply.toLowerCase();\nconst nextVisit = v.next_visit_at || null;\nlet out;\nif (/^(stop|unsubscribe)[.! ]*$/i.test(reply)) {\n  out = { status: 'OPTED_OUT', customer_reply: 'You have been unsubscribed from garden visit messages. Reply START anytime to opt back in.' };\n} else if (/\\b(complaint|complain|not happy|unhappy|damaged|broken|charged|never came|did not show|didn't show)\\b/i.test(reply)) {\n  out = { status: 'OWNER_ALERT_COMPLAINT', urgent: true,\n    customer_reply: 'Sorry about that - the owner has been alerted and will contact you directly today.',\n    owner_alert: `[COMPLAINT] ${v.name || 'Customer'} ${v.phone || ''} wrote: \"${reply.slice(0, 200)}\" - owner to call today, no automated reply beyond acknowledgement.` };\n} else if (/^(human|person|call me|owner)[.! ]*$/i.test(reply) || low.includes('talk to')) {\n  out = { status: 'OWNER_HANDOFF',\n    customer_reply: 'Sure, the owner will contact you directly. Please share your question here.',\n    owner_alert: `[HANDOFF] ${v.name || 'Customer'} ${v.phone || ''} asked for a person.` };\n} else if (v.bump_offered && /^(1|yes|ok|okay|accept|fine|works)[.! ]*$/i.test(reply)) {\n  out = { status: 'BUMP_ACCEPTED', visit_date: v.bump_new_date || null,\n    customer_reply: `Thanks ${v.name || ''}, your visit is moved to ${v.bump_new_date || 'the new day'}. Same round, same price.`,\n    owner_note: 'Customer accepted weather/crew bump to ' + (v.bump_new_date || 'new day') + '.' };\n} else if (v.bump_offered && /^(2|no|alternative|another day|other day)[.! ]*$/i.test(reply)) {\n  out = { status: 'BUMP_ALTERNATIVE_REQUESTED',\n    customer_reply: 'No problem - tell us which day suits you this week and we will fit you in.',\n    owner_alert: `[BUMP] ${v.name || 'Customer'} ${v.phone || ''} cannot do ${v.bump_new_date || 'the offered day'}; asked for an alternative day.` };\n} else if (/^(1|yes|confirm|confirmed)[.! ]*$/i.test(reply)) {\n  out = { status: 'VISIT_CONFIRMED',\n    customer_reply: `Thanks ${v.name || ''}, your garden visit is confirmed. Please make sure gates are unlocked and pets are inside.`,\n    owner_note: 'Visit confirmed ' + (v.visit_id || '') + '.' };\n} else if (/^(2|skip|skip this one|not this week)[.! ]*$/i.test(reply)) {\n  out = { status: 'VISIT_SKIPPED_ROUND_KEPT', round_cancelled: false, next_visit_at: nextVisit,\n    customer_reply: `No worries ${v.name || ''}, we will skip this visit. Your regular round stays booked${nextVisit ? ' - next visit ' + nextVisit : ''}. No charge for the skipped visit.`,\n    owner_note: 'Skipped one visit, round kept' + (nextVisit ? ', next ' + nextVisit : '') + '. No invoice for skipped visit.' };\n} else if (/^(3|reschedule|change|another day)[.! ]*$/i.test(reply)) {\n  out = { status: 'RESCHEDULE_REQUESTED',\n    customer_reply: 'No problem - which day this week suits you better? Reply with the day and we will move this visit.',\n    owner_alert: `[RESCHEDULE] ${v.name || 'Customer'} ${v.phone || ''} wants a different day for this visit.` };\n} else {\n  out = { status: 'CLARIFY',\n    customer_reply: v.bump_offered\n      ? 'Please reply 1 to accept the new day, 2 for a different day, or HUMAN to talk to the owner.'\n      : 'Please reply 1 to confirm tomorrow, 2 to skip this visit, 3 to reschedule, or HUMAN to talk to the owner.',\n    owner_note: 'Unclear reply, clarification sent (nothing guessed): \"' + reply.slice(0, 120) + '\"' };\n}\nreturn [{ json: { visit_id: v.visit_id || null, reply, ...out } }];"
+      },
+      "id": "85a68fa4-4039-4841-af3b-bdc0336a593d",
+      "name": "Handle Round Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "e7774d5b-100c-46e5-bd14-9d4e2de64c67",
+      "name": "Respond Round Reply",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "garden-visit-complete",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "cb1d5ff0-0667-42f4-9375-7485121e2379",
+      "name": "Visit Complete Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        560
+      ],
+      "webhookId": "garden-visit-complete"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 4) Visit completion + billing guard + review request.\n// Invoice is allowed ONLY for a completed visit with photo proof recorded.\n// This kills the \"charged for a visit that never happened\" dispute.\nconst b = $input.first().json.body || $input.first().json;\nconst v = b.visit || {};\nconst completed = b.completed === true;\nconst photo_proof = b.photo_proof === true;\nconst amount = typeof b.amount_aud === 'number' ? b.amount_aud : null;\nlet out;\nif (!completed) {\n  out = { status: 'VISIT_NOT_COMPLETED', invoice_allowed: false,\n    owner_alert: `[BILLING GUARD] Visit ${v.visit_id || ''} for ${v.name || 'customer'} was not marked completed - invoice blocked. Customer is told first with a new day.`,\n    customer_message: `Hi ${v.name || ''}, we could not complete your garden visit today. You have not been charged. We will message you the new day shortly - sorry for the change.` };\n} else if (!photo_proof) {\n  out = { status: 'COMPLETED_PHOTO_MISSING', invoice_allowed: false,\n    owner_alert: `[PHOTO MISSING] Visit ${v.visit_id || ''} marked completed without photo proof - invoice held until the crew adds the after photo.`,\n    customer_message: `Hi ${v.name || ''}, your garden visit is done. Thanks for being on the round.` };\n} else {\n  out = { status: 'VISIT_COMPLETED', invoice_allowed: true, invoice_amount_aud: amount,\n    customer_message: `Hi ${v.name || ''}, your garden visit is done and the after photo is saved to your job.${amount ? ' Invoice: A$' + amount + '.' : ''} If everything looks good, a quick Google review helps us a lot. Anything not right? Reply here and the owner will fix it.`,\n    review_request: true,\n    owner_note: 'Visit completed with photo proof; invoice allowed' + (amount ? ' A$' + amount : '') + '; review request sent.' };\n}\nreturn [{ json: { visit_id: v.visit_id || null, completed, photo_proof, ...out } }];"
+      },
+      "id": "a21aa020-fc28-4f9a-ad08-13db70761a49",
+      "name": "Billing Guard + Review",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "18c864d7-ea77-4bd8-acd7-3aa7c4c008ec",
+      "name": "Respond Visit",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        560
+      ]
+    }
+  ],
+  "connections": {
+    "Quote Request Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate + Sourced Quote",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate + Sourced Quote": {
+      "main": [
+        [
+          {
+            "node": "Valid Quote Request?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Quote Request?": {
+      "main": [
+        [
+          {
+            "node": "Instant Quote Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ask For Missing Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Instant Quote Reply": {
+      "main": [
+        [
+          {
+            "node": "Respond Quote",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask For Missing Details": {
+      "main": [
+        [
+          {
+            "node": "Respond Needs Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Round Reply Webhook": {
+      "main": [
+        [
+          {
+            "node": "Handle Round Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handle Round Reply": {
+      "main": [
+        [
+          {
+            "node": "Respond Round Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Visit Complete Webhook": {
+      "main": [
+        [
+          {
+            "node": "Billing Guard + Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Billing Guard + Review": {
+      "main": [
+        [
+          {
+            "node": "Respond Visit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
