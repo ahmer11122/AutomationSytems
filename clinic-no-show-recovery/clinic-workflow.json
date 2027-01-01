@@ -1,0 +1,259 @@
+{
+  "name": "Clinic No-Show Recovery (Ahmer Ali)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "clinic-appointment",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "0f3d3ccb-afa1-4f82-81f4-b3242310da9c",
+      "name": "Appointment Intake Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "clinic-appointment"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 1) Appointment intake -> validate + no-show risk score.\n// Risk evidence: past no-shows concentrate (5% of patients = 21.8% of no-shows,\n// Helsinki); lead time >5 days sharply raises no-show (Tufts); new patients higher.\nconst b = $input.first().json.body || $input.first().json;\n// Sample config (labelled sample in outputs). Replace with clinic's real services/hours.\nconst SERVICES = { checkup:30, scaling_polishing:45, filling:45, root_canal:60, braces_consult:30 };\nconst HOURS = { open:[10,14], evening:[17,21], closed_day:0 }; // Sunday closed (sample)\nconst msg = String(b.message || b.text || '').trim();\nconst opt_out = /^(stop|unsubscribe|band karo|mat bhejo)[.! ]*$/i.test(msg);\nlet phone = String(b.phone || b.from || '').replace(/[^0-9+]/g, '');\nif (phone.startsWith('00')) phone = '+' + phone.slice(2);\nelse if (phone.startsWith('0')) phone = '+92' + phone.slice(1);\nelse if (phone.startsWith('92')) phone = '+' + phone;\nconst phone_valid = /^\\+92\\d{10}$/.test(phone);\nconst name = String(b.name || 'Patient').trim().slice(0,60) || 'Patient';\nconst service = String(b.service || '').toLowerCase().replace(/[\\s-]+/g,'_');\nconst now = b.now ? new Date(b.now) : new Date();\nconst appt = b.appointment_at ? new Date(b.appointment_at) : null;\nconst errors = [];\nif (!phone_valid) errors.push('valid Pakistan mobile number missing');\nif (!SERVICES[service]) errors.push('service not in clinic list: ' + (service || '(blank)'));\nif (!appt || isNaN(appt)) errors.push('appointment date/time missing');\nelse {\n  if (appt <= now) errors.push('appointment time is in the past');\n  // Clinic-local time (Asia/Karachi), never server timezone.\n  const parts = new Intl.DateTimeFormat('en-US', { timeZone:'Asia/Karachi',\n    weekday:'short', hour:'numeric', minute:'numeric', hour12:false }).formatToParts(appt);\n  const get = t => parts.find(p => p.type === t).value;\n  if (get('weekday') === 'Sun' && HOURS.closed_day === 0) errors.push('clinic closed on that day (sample: Sunday)');\n  const h = (parseInt(get('hour'),10) % 24) + parseInt(get('minute'),10)/60;\n  const inHours = (h >= HOURS.open[0] && h < HOURS.open[1]) || (h >= HOURS.evening[0] && h < HOURS.evening[1]);\n  if (!inHours) errors.push('appointment outside clinic hours (sample: 10-14, 17-21)');\n}\nconst lead_days = appt && !isNaN(appt) ? Math.round((appt - now)/86400000*10)/10 : null;\nconst past_no_shows = Math.max(0, parseInt(b.past_no_shows ?? 0, 10) || 0);\nconst is_new_patient = b.is_new_patient === true;\nlet risk = 0; const risk_reasons = [];\nif (past_no_shows >= 2) { risk += 40; risk_reasons.push(past_no_shows + ' past no-shows'); }\nelse if (past_no_shows === 1) { risk += 20; risk_reasons.push('1 past no-show'); }\nif (lead_days !== null && lead_days > 5) { risk += 25; risk_reasons.push('booked ' + lead_days + ' days ahead'); }\nelse if (lead_days !== null && lead_days > 2) { risk += 10; risk_reasons.push('booked ' + lead_days + ' days ahead'); }\nif (is_new_patient) { risk += 15; risk_reasons.push('new patient'); }\nrisk = Math.min(100, risk);\nconst risk_level = risk >= 50 ? 'HIGH' : risk >= 25 ? 'MEDIUM' : 'LOW';\nreturn [{ json: {\n  appointment_id: 'APT-' + Date.now().toString(36).toUpperCase(),\n  source: b.source || 'whatsapp', name, phone, phone_valid, service,\n  duration_minutes: SERVICES[service] || null,\n  appointment_at: appt && !isNaN(appt) ? appt.toISOString() : null,\n  lead_days, past_no_shows, is_new_patient, opt_out,\n  risk_score: risk, risk_level, risk_reasons,\n  valid: errors.length === 0 && !opt_out, errors,\n  sample_config: true, received_at: now.toISOString(),\n}}];"
+      },
+      "id": "3c73fde2-f910-4543-9296-9165085cb65f",
+      "name": "Validate + No-Show Risk",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "a13e852d-1fe2-4bc1-80b3-706dc735f7f9",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "20faad61-33bc-46cc-88a5-27592975838e",
+      "name": "Valid Appointment?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 2) Confirmation + two-way reminder plan. Dedup key includes appointment DATE so a\n// rescheduled appointment gets a fresh reminder (community-reported bug fix), and the\n// appointment ID so repeat patients' other bookings are never marked sent.\nconst j = $input.first().json;\nconst dateKey = j.appointment_at.slice(0,10);\nconst when = j.appointment_at.replace('T',' ').slice(0,16) + ' UTC';\nconst reminders = [\n  { type:'two_way_48h', send_before_hours:48, dedup_key: j.appointment_id + ':48h:' + dateKey,\n    text: `Assalamualaikum ${j.name}, reminder: your ${j.service.replace(/_/g,' ')} appointment is on ${when}. Reply 1 to confirm, 2 to reschedule, 3 to cancel. Need a person? Reply HUMAN.` },\n  { type:'morning_of', send_before_hours:3, dedup_key: j.appointment_id + ':dayof:' + dateKey,\n    text: `Assalamualaikum ${j.name}, today is your ${j.service.replace(/_/g,' ')} appointment at ${when}. Reply 1 if you are coming, 2 to reschedule. Need a person? Reply HUMAN.` },\n];\nif (j.risk_level !== 'LOW') reminders.unshift(\n  { type:'extra_risk_check', send_before_hours:72, dedup_key: j.appointment_id + ':risk:' + dateKey,\n    text: `Assalamualaikum ${j.name}, just checking your ${j.service.replace(/_/g,' ')} appointment on ${when} still suits you. Reply 1 to confirm, 2 to reschedule, 3 to cancel.` });\nconst status = j.risk_level === 'HIGH' ? 'BOOKED_NEEDS_CONFIRMATION_CALL' : 'BOOKED';\nreturn [{ json: { ...j, status, reminders,\n  patient_confirmation: `Assalamualaikum ${j.name}, your ${j.service.replace(/_/g,' ')} appointment is booked for ${when} (${j.duration_minutes} min). We will remind you before the visit - reply 1 to confirm, 2 to reschedule, 3 to cancel. Need a person? Reply HUMAN.`,\n  staff_alert: j.risk_level === 'HIGH'\n    ? `[HIGH NO-SHOW RISK ${j.risk_score}] Call ${j.name} ${j.phone} to confirm ${j.appointment_id} (${j.service}, ${when}). Reasons: ${j.risk_reasons.join(', ')}.`\n    : `[NEW BOOKING] ${j.appointment_id} ${j.service} ${when} - risk ${j.risk_level} ${j.risk_score}.`,\n} }];"
+      },
+      "id": "7e2c4998-5789-4f46-8549-6eacc8339e71",
+      "name": "Confirmation + Reminder Plan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "0816ddcd-4723-4aee-acb7-b659d839c9e0",
+      "name": "Respond Appointment",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const j = $input.first().json;\nif (j.opt_out) return [{ json: { ...j, status:'OPTED_OUT',\n  patient_reply:'You have been unsubscribed from clinic reminders. Reply START anytime to opt back in.' } }];\nreturn [{ json: { ...j, status:'NEEDS_DETAILS', appointment_ticket:null,\n  patient_reply: 'Assalamualaikum, we could not book yet: ' + j.errors.join('; ') +\n    '. Please send your name, mobile number, service and preferred date/time. Need a person? Reply HUMAN.' } }];"
+      },
+      "id": "27911428-0041-42c8-9229-6500170a40e1",
+      "name": "Ask For Missing Details",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "32f2cc69-34b9-459c-b877-d978fda5928d",
+      "name": "Respond Needs Details",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        880,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "clinic-reply",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "a3d853ee-9c0b-4177-a2d8-4fae732f315c",
+      "name": "Patient Reply Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        320
+      ],
+      "webhookId": "clinic-reply"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 3) Patient reply handling. Cancel/reschedule RELEASES the slot to the waitlist\n// (reminders alone do not close schedule gaps; backfill does). Medical words go to a\n// human - this bot books visits, it never gives medical advice.\nconst b = $input.first().json.body || $input.first().json;\nconst a = b.appointment || {};\nconst reply = String(b.reply || b.message || b.text || '').trim();\nconst low = reply.toLowerCase();\nconst waitlist = Array.isArray(b.waitlist) ? b.waitlist : [];\nfunction waitlistOffer(released) {\n  const match = waitlist.find(w => w && !w.opt_out &&\n    (!w.service || w.service === a.service) && w.phone !== a.phone);\n  if (!match) return { waitlist_offer:null,\n    staff_note:'Slot released, waitlist empty/no match - offer to walk-ins.' };\n  return { waitlist_offer: { to_name: match.name || 'Patient', to_phone: match.phone,\n      service: a.service, slot: a.appointment_at, offer_expires_minutes:30,\n      text:`Assalamualaikum ${match.name || ''}, a ${String(a.service||'').replace(/_/g,' ')} slot just opened on ${String(a.appointment_at||'').replace('T',' ').slice(0,16)} UTC. Reply YES within 30 minutes to take it, or ignore and stay on the waitlist.` },\n    staff_note:'Slot offered to waitlist patient ' + (match.name || match.phone) + ' (30 min expiry).' };\n}\nlet out;\nif (/^(stop|unsubscribe|band karo|mat bhejo)[.! ]*$/i.test(reply)) {\n  out = { status:'OPTED_OUT', patient_reply:'You have been unsubscribed from clinic reminders. Reply START anytime to opt back in.' };\n} else if (/\\b(emergency|severe pain|swelling|bleeding|fever|pus|trauma|accident)\\b/i.test(reply)) {\n  out = { status:'STAFF_HANDOFF_URGENT', urgent:true,\n    patient_reply:'We are connecting you to clinic staff right away. If this is an emergency, please call the clinic or visit the nearest emergency department.',\n    staff_alert:`[URGENT HANDOFF] ${a.name||'Patient'} ${a.phone||''} wrote: \"${reply.slice(0,200)}\" - staff to respond now, no automated medical advice sent.` };\n} else if (/^(human|staff|reception|bandah|insaan)[.! ]*$/i.test(reply) || low.includes('talk to')) {\n  out = { status:'STAFF_HANDOFF',\n    patient_reply:'Sure, connecting you to clinic staff. Please share your question here and they will reply.',\n    staff_alert:`[HANDOFF] ${a.name||'Patient'} ${a.phone||''} asked for a person.` };\n} else if (/^(1|yes|confirm|confirmed|aa raha|aa rahi|theek hai)[.! ]*$/i.test(reply)) {\n  out = { status:'CONFIRMED_BY_PATIENT',\n    patient_reply:`Shukriya ${a.name||''}, your appointment is confirmed. Please arrive 10 minutes early. Need to change? Reply 2 to reschedule.`,\n    staff_note:'Patient confirmed ' + (a.appointment_id||'') + '.' };\n} else if (/^(2|reschedule|change|time change)[.! ]*$/i.test(reply)) {\n  const w = waitlistOffer(a);\n  out = { status:'RESCHEDULE_REQUESTED', slot_released:true, ...w,\n    patient_reply:'No problem, your old slot is released. Please send your preferred new date and time and we will book the closest open slot.',\n    staff_alert:`[RESCHEDULE] ${a.name||'Patient'} ${a.phone||''} wants a new time for ${a.service||''}. ${w.staff_note}` };\n} else if (/^(3|cancel|cancel kar do)[.! ]*$/i.test(reply)) {\n  const w = waitlistOffer(a);\n  out = { status:'CANCELLED_BY_PATIENT', slot_released:true, ...w,\n    patient_reply:'Your appointment is cancelled. Whenever you are ready, message us to book again.',\n    staff_alert:`[CANCELLED] ${a.appointment_id||''} ${a.service||''} slot released. ${w.staff_note}` };\n} else {\n  out = { status:'CLARIFY',\n    patient_reply:'Please reply 1 to confirm, 2 to reschedule, 3 to cancel, or HUMAN to talk to clinic staff.',\n    staff_note:'Unclear reply, clarification sent (nothing guessed): \"' + reply.slice(0,120) + '\"' };\n}\nreturn [{ json: { appointment_id: a.appointment_id || null, reply, ...out } }];"
+      },
+      "id": "45e12dc3-9bd0-494d-9650-e178285b8f1c",
+      "name": "Handle Patient Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "333ab7e3-253b-4d41-a5d4-c1234463c3d3",
+      "name": "Respond Reply",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 2,
+      "position": [
+        440,
+        320
+      ]
+    }
+  ],
+  "connections": {
+    "Appointment Intake Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate + No-Show Risk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate + No-Show Risk": {
+      "main": [
+        [
+          {
+            "node": "Valid Appointment?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Appointment?": {
+      "main": [
+        [
+          {
+            "node": "Confirmation + Reminder Plan",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ask For Missing Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Confirmation + Reminder Plan": {
+      "main": [
+        [
+          {
+            "node": "Respond Appointment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask For Missing Details": {
+      "main": [
+        [
+          {
+            "node": "Respond Needs Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Patient Reply Webhook": {
+      "main": [
+        [
+          {
+            "node": "Handle Patient Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handle Patient Reply": {
+      "main": [
+        [
+          {
+            "node": "Respond Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

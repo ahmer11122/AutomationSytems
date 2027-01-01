@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clinic Appointments — Ahmer Ali</title>
+<style>
+:root{--bg:#fbfbfa;--surface:#fff;--text:#1a2b1f;--dim:#6b7568;--border:#e7eae3;
+--accent:#7fae00;--accent-soft:#f0f6df;--ink:#15301d;--lime:#c8f53a;--red:#b3261e;--amber:#9a6200;
+--ease-out:cubic-bezier(.23,1,.32,1)}
+*{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;
+background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased}
+.tnum{font-variant-numeric:tabular-nums}
+button{font:inherit;cursor:pointer;min-height:2.25rem}
+.btn{transition:background-color 150ms ease,color 150ms ease,border-color 150ms ease,transform 160ms var(--ease-out)}
+.btn:active{transform:scale(.97)}
+.app{display:flex;min-height:100dvh;width:100%}
+aside{width:232px;flex-shrink:0;border-right:1px solid var(--border);background:var(--surface);
+padding:18px 14px;display:flex;flex-direction:column;gap:4px;transition:width 200ms var(--ease-out)}
+aside.closed{width:64px}aside.closed .lbl,aside.closed .brand-text{display:none}
+.brand{display:flex;align-items:center;gap:10px;padding:2px 8px 16px}
+.brand b{font-size:15px;letter-spacing:-.01em;display:block}
+.brand span{font-size:12px;color:var(--dim)}
+nav{display:flex;flex-direction:column;gap:2px}
+nav button{display:flex;align-items:center;gap:10px;border:0;background:none;text-align:left;
+padding:9px 10px;border-radius:8px;font-size:14px;font-weight:500;color:#33463a}
+nav button:hover{background:#f4f7ec}nav button.on{background:var(--accent-soft);color:var(--ink);font-weight:600}
+nav .count{margin-left:auto;font-size:12px;color:var(--dim)}
+.collapse{margin-top:auto;border:0;background:none;color:var(--dim);text-align:left;padding:9px 10px;font-size:13px;border-radius:8px}
+.collapse:hover{background:#f4f7ec}
+main{flex:1;min-width:0;padding:22px 28px 40px}
+.top{display:flex;align-items:center;gap:12px;margin-bottom:20px}
+.top h1{font-size:20px;letter-spacing:-.02em;margin:0}
+.top .live{margin-left:auto;font-size:12px;font-weight:600;color:var(--accent)}
+.burger{display:none;border:1px solid var(--border);background:var(--surface);border-radius:8px;width:38px;padding:0;font-size:17px}
+.stats{display:grid;grid-template-columns:repeat(6,1fr);border-top:1px solid var(--border);
+border-bottom:1px solid var(--border);margin-bottom:26px}
+.stat{padding:14px 16px 14px 0}.stat+.stat{border-left:1px solid var(--border);padding-left:16px}
+.stat b{font-size:24px;font-weight:650;letter-spacing:-.02em;display:block}
+.stat span{font-size:12px;color:var(--dim)}
+.stat.alert b{color:var(--amber)}.stat.urgent b{color:var(--red)}
+h2{font-size:15px;font-weight:600;letter-spacing:-.01em;margin:0 0 6px}
+.row{display:flex;align-items:center;gap:14px;padding:13px 0;border-top:1px solid var(--border)}
+.row:first-of-type{border-top:0}
+.avatar{width:36px;height:36px;flex-shrink:0;border-radius:50%;background:#eef3e2;color:#46601f;
+display:grid;place-items:center;font-weight:600;font-size:13px}
+.grow{flex:1;min-width:0}.grow b{font-size:14px;font-weight:600}
+.sub{font-size:13px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.status{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:500;color:#33463a;white-space:nowrap}
+.dot{width:6px;height:6px;border-radius:99px;flex-shrink:0}
+.amount{font-size:14px;font-weight:600;text-align:right;white-space:nowrap}
+.risk{width:84px;flex-shrink:0}.risk .top-line{display:flex;justify-content:space-between;font-size:12px}
+.risk .bar{margin-top:4px;height:3px;border-radius:99px;background:#ecefe7;overflow:hidden}
+.risk .fill{height:100%;border-radius:99px;transition:width 240ms var(--ease-out)}
+.actions{display:flex;gap:6px;flex-wrap:wrap}
+.act{border:1px solid #e0e4da;background:var(--surface);border-radius:8px;padding:6px 12px;
+font-size:13px;font-weight:500;color:#33463a}
+.act:hover{border-color:#c9d4ba;background:#f7faf0}
+.act.primary{background:var(--ink);border-color:var(--ink);color:#fff}
+.act.primary:hover{background:#1e4229}
+.chart{margin:8px 0 30px;max-width:720px}
+.bar-row{display:grid;grid-template-columns:170px 1fr 32px;gap:12px;align-items:center;padding:5px 0;font-size:13px}
+.bar-row .track{height:14px;background:#f0f2ea;border-radius:4px;overflow:hidden}
+.bar-row .fill{height:100%;background:var(--accent);border-radius:4px;transition:width 240ms var(--ease-out)}
+.bar-row .n{text-align:right;color:var(--dim)}
+.empty{color:var(--dim);font-size:14px;padding:18px 0}
+.evt{display:flex;gap:14px;padding:10px 0;border-top:1px solid var(--border);font-size:13px}
+.evt:first-of-type{border-top:0}.evt time{color:var(--dim);white-space:nowrap}
+.task-urgent b{color:var(--red)}
+section.view{display:none}section.view.on{display:block;animation:fade 200ms var(--ease-out) both}
+@keyframes fade{from{opacity:0}}
+@media(prefers-reduced-motion:reduce){.btn:active{transform:none}section.view.on{animation:none}}
+@media(max-width:1100px){.stats{grid-template-columns:repeat(3,1fr)}
+.stat:nth-child(4){border-left:0;padding-left:0}.stat{border-top:1px solid var(--border)}
+.stat:nth-child(-n+3){border-top:0}}
+@media(max-width:760px){
+aside{position:fixed;inset:0 auto 0 0;z-index:60;transform:translateX(-100%);transition:transform 240ms var(--ease-out)}
+aside.open{transform:none;box-shadow:0 0 40px rgba(0,0,0,.18)}
+aside.closed{width:232px}aside.closed .lbl,aside.closed .brand-text{display:block}
+.burger{display:block}main{padding:16px 16px 32px}
+.stats{grid-template-columns:repeat(2,1fr)}
+.stat{border-top:1px solid var(--border);padding-left:0}
+.stat:nth-child(odd){border-left:0;padding-left:0}
+.stat:nth-child(even){border-left:1px solid var(--border);padding-left:14px}
+.stat:nth-child(-n+2){border-top:0}
+.row{display:grid;grid-template-columns:36px 1fr auto;column-gap:12px;row-gap:8px}
+.row .avatar{grid-row:1}.row .grow{grid-column:2}.row .amount{grid-column:3;grid-row:1}
+.row .risk{grid-column:2;width:110px}.row .status{grid-column:3;justify-self:end}
+.row .actions{grid-column:2/4}.row .actions .act{flex:1}
+.sub{white-space:normal}.bar-row{grid-template-columns:120px 1fr 28px}}
+
+.tag{font-size:11px;font-weight:600;color:var(--dim);border:1px solid var(--border);
+border-radius:99px;padding:1px 7px;vertical-align:1px}
+.when{font-size:13px;font-weight:600;text-align:right;white-space:nowrap}
+.when span{display:block;font-size:12px;font-weight:400;color:var(--dim)}
+@media(max-width:760px){.row .when{grid-column:3;grid-row:1}}
+</style></head><body>
+
+<div class="app">
+<aside id="side">
+  <div class="brand">
+    
+    <div class="brand-text"><b>Ahmer Ali</b><span>Clinic appointments</span></div>
+  </div>
+  <nav id="nav"></nav>
+  <button class="collapse btn" id="collapse" aria-label="Collapse sidebar">‹ <span class="lbl">Collapse</span></button>
+</aside>
+<main>
+  <div class="top">
+    <button class="burger btn" id="burger" aria-label="Open menu">☰</button>
+    <h1 id="title">Overview</h1>
+    <span class="live">● Live</span>
+  </div>
+  <section class="view on" id="view-overview">
+    <div class="stats" id="stats"></div>
+    <h2>Appointments by status</h2>
+    <div class="chart" id="chart"></div>
+    <h2>Needs attention</h2>
+    <div id="attention"></div>
+  </section>
+  <section class="view" id="view-appointments"><h2>All appointments</h2><div id="appointments"></div></section>
+  <section class="view" id="view-waitlist"><h2>Waitlist</h2><div id="waitlist"></div></section>
+  <section class="view" id="view-tasks"><h2>Staff tasks</h2><div id="tasks"></div></section>
+  <section class="view" id="view-activity"><h2>Activity</h2><div id="activity"></div></section>
+</main>
+</div>
+<script>
+const LABEL={booked:'Booked',needs_confirmation_call:'High risk — call',needs_details:'Needs details',
+confirmed:'Confirmed',rescheduled:'Reschedule requested',staff_handoff:'Staff handoff',
+urgent_handoff:'Urgent handoff',clarify:'Clarify reply',checked_in:'Checked in',completed:'Completed',
+no_show:'No-show',cancelled:'Cancelled',opted_out:'Opted out'};
+const DOT={booked:'#7fae00',needs_confirmation_call:'#c07f00',needs_details:'#c2512f',
+confirmed:'#2f7d32',rescheduled:'#a8861b',staff_handoff:'#6d8f3a',urgent_handoff:'#b3261e',
+clarify:'#93a86b',checked_in:'#4c9455',completed:'#15301d',no_show:'#b3261e',
+cancelled:'#b6bcb0',opted_out:'#9aa294'};
+const NEXT={booked:[['confirmed','Confirm'],['checked_in','Check in'],['no_show','No-show'],['cancelled','Cancel']],
+needs_confirmation_call:[['confirmed','Confirmed on call'],['checked_in','Check in'],['no_show','No-show'],['cancelled','Cancel']],
+confirmed:[['checked_in','Check in'],['no_show','No-show'],['cancelled','Cancel']],
+checked_in:[['completed','Complete visit'],['cancelled','Cancel']],
+rescheduled:[['confirmed','Rebooked'],['cancelled','Cancel']],
+staff_handoff:[['confirmed','Confirm'],['cancelled','Cancel']],
+urgent_handoff:[['confirmed','Handled'],['cancelled','Cancel']],
+clarify:[['confirmed','Confirm'],['cancelled','Cancel']],
+needs_details:[['cancelled','Cancel']]};
+const VIEWS=[['overview','Overview'],['appointments','Appointments'],['waitlist','Waitlist'],['tasks','Tasks'],['activity','Activity']];
+let view='overview', data={appointments:[],stats:{},waitlist:[],tasks:[],events:[]};
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const initials=n=>(n||'?').trim().split(/\s+/).slice(0,2).map(w=>w[0]||'').join('').toUpperCase()||'?';
+const svc=s=>esc(String(s||'—').replace(/_/g,' '));
+const tag=x=>x.is_sample?' <span class="tag">Sample</span>':'';
+function when(a){
+ if(!a.appointment_at)return '<span class="when">No time yet</span>';
+ const d=new Date(a.appointment_at), tz={timeZone:'Asia/Karachi'};
+ return `<span class="when">${esc(d.toLocaleString('en-GB',{...tz,weekday:'short',day:'numeric',month:'short'}))}<span>${esc(d.toLocaleString('en-GB',{...tz,hour:'numeric',minute:'2-digit'}))} PKT</span></span>`;
+}
+function risk(a){const c=a.risk_level==='HIGH'?'#b3261e':a.risk_level==='MEDIUM'?'#c07f00':'#7fae00';
+ return `<div class="risk"><div class="top-line"><span style="color:${c};font-weight:500">${esc((a.risk_level||'—').toLowerCase())}</span><span class="tnum" style="color:var(--dim)">${a.risk_score}</span></div><div class="bar"><div class="fill" style="width:${Math.max(3,Math.min(100,a.risk_score))}%;background:${c}"></div></div></div>`;}
+function apptRow(a,actions=true){
+ return `<div class="row"><span class="avatar">${esc(initials(a.name))}</span>
+  <div class="grow"><b>${esc(a.name||'Patient')}</b>${tag(a)} <span class="sub">· ${esc(a.appointment_id)}</span>
+   <div class="sub">${svc(a.service)}${a.duration_minutes?' · '+a.duration_minutes+' min':''} · ${esc(a.phone||'')}</div>
+   ${a.risk_reasons.length?`<div class="sub">${a.risk_reasons.map(esc).join(', ')}</div>`:''}
+   ${a.errors.length?`<div class="sub">Missing: ${a.errors.map(esc).join('; ')}</div>`:''}
+   ${a.recovered_from_waitlist?'<div class="sub">Slot recovered from waitlist</div>':''}
+   ${a.waitlist_offer?`<div class="sub">Waitlist offer → ${esc(a.waitlist_offer.to_name||'')} (${esc(a.waitlist_offer.offer_expires_minutes)} min expiry)</div>`:''}</div>
+  ${risk(a)}
+  <span class="status"><span class="dot" style="background:${DOT[a.status]||'#7fae00'}"></span>${esc(LABEL[a.status]||a.status)}</span>
+  ${when(a)}
+  ${actions&&NEXT[a.status]?`<span class="actions">${NEXT[a.status].map(([s,l],i)=>
+    `<button class="act btn ${i===0?'primary':''}" onclick="move('${esc(a.appointment_id)}','${s}')">${l}</button>`).join('')}</span>`:''}
+ </div>`;}
+async function move(id,status){const r=await fetch('/api/appointments/'+encodeURIComponent(id)+'/status',
+ {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({status})});
+ if(!r.ok)alert((await r.json()).error||'Could not move appointment');load();}
+async function acceptOffer(id){const r=await fetch('/api/waitlist/'+id+'/accept',{method:'POST'});
+ if(!r.ok)alert((await r.json()).error||'Could not accept offer');load();}
+async function doneTask(id){const r=await fetch('/api/tasks/'+id+'/done',{method:'POST'});
+ if(!r.ok)alert((await r.json()).error||'Could not complete task');load();}
+function render(){
+ const s=data.stats;
+ document.getElementById('nav').innerHTML=VIEWS.map(([v,l])=>
+  `<button class="btn ${view===v?'on':''}" onclick="go('${v}')"><span class="lbl">${l}</span>${
+   v==='tasks'&&s.open_tasks?`<span class="count tnum">${s.open_tasks}</span>`:''}${
+   v==='appointments'?`<span class="count tnum">${data.appointments.length}</span>`:''}${
+   v==='waitlist'&&s.offers_active?`<span class="count tnum">${s.offers_active}</span>`:''}</button>`).join('');
+ document.getElementById('title').textContent=VIEWS.find(([v])=>v===view)[1];
+ VIEWS.forEach(([v])=>document.getElementById('view-'+v).classList.toggle('on',view===v));
+ document.getElementById('stats').innerHTML=`
+  <div class="stat"><b class="tnum">${s.today_appointments??0}</b><span>Appointments today</span></div>
+  <div class="stat ${s.high_risk_count?'alert':''}"><b class="tnum">${s.high_risk_count??0}</b><span>High risk — call first</span></div>
+  <div class="stat"><b class="tnum">${s.confirmed??0}</b><span>Confirmed</span></div>
+  <div class="stat"><b class="tnum">${s.slots_recovered??0}</b><span>Slots recovered</span></div>
+  <div class="stat"><b class="tnum">${s.no_show_rate_percent==null?'—':s.no_show_rate_percent+'%'}</b><span>No-show rate (${s.no_shows??0}/${(s.completed??0)+(s.no_shows??0)} recorded)</span></div>
+  <div class="stat ${s.urgent_tasks?'urgent':''}"><b class="tnum">${s.open_tasks??0}</b><span>Open tasks${s.urgent_tasks?' · '+s.urgent_tasks+' urgent':''}</span></div>`;
+ const stages=Object.entries(s.by_status||{}).map(([status,n])=>({status,n}))
+  .sort((a,b)=>b.n-a.n), max=Math.max(1,...stages.map(x=>x.n));
+ document.getElementById('chart').innerHTML=stages.length?stages.map(x=>
+  `<div class="bar-row"><span>${esc(LABEL[x.status]||x.status)}</span>
+   <span class="track"><span class="fill" style="display:block;width:${Math.round(x.n/max*100)}%"></span></span>
+   <span class="n tnum">${x.n}</span></div>`).join(''):'<p class="empty">No appointments yet.</p>';
+ const attn=data.appointments.filter(a=>['needs_confirmation_call','urgent_handoff','needs_details','staff_handoff'].includes(a.status));
+ document.getElementById('attention').innerHTML=attn.length?attn.map(a=>apptRow(a)).join('')
+  :'<p class="empty">Nothing needs attention. High-risk bookings and handoffs appear here.</p>';
+ document.getElementById('appointments').innerHTML=data.appointments.length?data.appointments.map(a=>apptRow(a)).join('')
+  :'<p class="empty">No appointments yet. New bookings appear here automatically.</p>';
+ document.getElementById('waitlist').innerHTML=data.waitlist.length?data.waitlist.map(w=>
+  `<div class="row"><span class="avatar">${esc(initials(w.name))}</span>
+   <div class="grow"><b>${esc(w.name||'Patient')}</b>${tag(w)}
+    <div class="sub">${svc(w.service)} · ${esc(w.phone||'')}${w.preferred_window?' · '+esc(w.preferred_window):''}</div>
+    ${w.status==='offered'?`<div class="sub">Offered slot ${esc(when({appointment_at:w.offered_slot}).replace(/<[^>]+>/g,' '))} — reply YES before ${esc(new Date(w.offer_expires_at).toLocaleTimeString('en-GB',{timeZone:'Asia/Karachi',hour:'numeric',minute:'2-digit'}))} PKT</div>`:''}
+    ${w.status==='accepted'?`<div class="sub">Slot recovered as ${esc(w.recovered_appointment_id||'')}</div>`:''}</div>
+   <span class="status"><span class="dot" style="background:${w.status==='offered'?'#c07f00':w.status==='accepted'?'#2f7d32':'#9aa294'}"></span>${esc(w.status[0].toUpperCase()+w.status.slice(1))}</span>
+   ${w.status==='offered'?`<span class="actions"><button class="act btn primary" onclick="acceptOffer(${w.id})">Patient said YES</button></span>`:''}
+  </div>`).join('')
+  :'<p class="empty">Waitlist is empty. Cancelled slots are offered here automatically.</p>';
+ const open=data.tasks.filter(t=>t.status==='open');
+ document.getElementById('tasks').innerHTML=open.length?open.map(t=>
+  `<div class="row ${t.priority==='urgent'?'task-urgent':''}"><div class="grow"><b>${esc(t.title)}</b>${tag(t)}
+   <div class="sub">${esc(t.appointment_id||'')}${t.phone?' · '+esc(t.phone):''}${t.detail?' · '+esc(t.detail):''}</div></div>
+   <button class="act btn" onclick="doneTask(${t.id})">Done</button></div>`).join('')
+  :'<p class="empty">No open tasks. Confirmation calls and handoffs appear here.</p>';
+ document.getElementById('activity').innerHTML=data.events.length?data.events.map(e=>
+  `<div class="evt"><time>${esc(new Date(e.created_at.replace(' ','T')+'Z').toLocaleString('en-GB',{timeZone:'Asia/Karachi',day:'numeric',month:'short',hour:'numeric',minute:'2-digit'}))}</time>
+   <span><b>${esc(e.appointment_id)}</b> · ${esc(String(e.detail||e.event).replace(/_/g,' '))}</span></div>`).join('')
+  :'<p class="empty">No activity yet.</p>';
+}
+function go(v){view=v;document.getElementById('side').classList.remove('open');render();}
+document.getElementById('burger').onclick=()=>document.getElementById('side').classList.toggle('open');
+document.getElementById('collapse').onclick=()=>document.getElementById('side').classList.toggle('closed');
+async function load(){
+ const [a,e]=await Promise.all([fetch('/api/appointments'),fetch('/api/events')]);
+ data={...(await a.json()),events:(await e.json()).events};render();}
+load();setInterval(load,5000);
+</script></body></html>
